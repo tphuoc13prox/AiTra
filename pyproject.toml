@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aitra"
+version = "0.1.0"
+description = "Split Vietnamese restaurant bills from a receipt photo and one sentence."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+# Each workstream adds what it needs here, with versions as installed in the `aitra` env.
+train = [
+    "torch==2.11.0",
+    "torchvision==0.26.0",
+    "bitsandbytes==0.50.2",
+]
+data = []
+app = []
+eval = []
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
