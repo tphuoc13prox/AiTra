@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# data and models stay local
+data/
+models/
+outputs/
+*.safetensors
+*.bin
+
+# Claude Code project instructions (local only)
+CLAUDE.md
