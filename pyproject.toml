@@ -20,7 +20,10 @@ train = [
     "torchvision==0.26.0",
     "bitsandbytes==0.50.2",
 ]
-data = []
+data = [
+    "pillow==13.0.0",
+    "numpy==2.4.6",
+]
 app = [
     "fastapi==0.165.2",
     "uvicorn==0.55.0",
