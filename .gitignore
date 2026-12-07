@@ -224,6 +224,7 @@ __marimo__/
 
 # data and models stay local
 data/
+!src/aitra/data/
 models/
 outputs/
 *.safetensors

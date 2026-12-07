@@ -1,0 +1,19 @@
+{
+  "_status": "PROVISIONAL - wording pending Phuoc's decision (ADR-0004, D3). Images rendered with this file are for review only, not for training.",
+  "_source": "Minimum wording for a readable receipt; the task brief named Tổng cộng, Thành tiền, VAT, Subtotal, Total.",
+  "title": ["HÓA ĐƠN THANH TOÁN", "PHIẾU THANH TOÁN", "HÓA ĐƠN", "RECEIPT"],
+  "item": ["Tên món", "Món", "Item"],
+  "qty": ["SL", "Qty"],
+  "unit_price": ["Đơn giá", "Giá", "Price"],
+  "amount": ["Thành tiền", "T.Tiền", "Amount"],
+  "subtotal": ["Tạm tính", "Cộng tiền hàng", "Subtotal"],
+  "discount": ["Giảm giá", "Chiết khấu", "Discount"],
+  "service_fee": ["Phí dịch vụ", "Phí phục vụ", "Service charge"],
+  "vat": ["VAT", "Thuế VAT", "Thuế GTGT"],
+  "total": ["Tổng cộng", "Thanh toán", "Total"],
+  "vat_included_note": ["Giá đã bao gồm VAT", "VAT included"],
+  "table": ["Bàn", "Table"],
+  "date": ["Ngày", "Date"],
+  "footer": ["Cảm ơn quý khách", "Thank you"],
+  "merchant_patterns": ["Quán {w}", "Nhà hàng {w}", "{w} Restaurant", "Café {w}"]
+}

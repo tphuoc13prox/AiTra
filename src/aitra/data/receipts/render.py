@@ -1,0 +1,269 @@
+"""Draw a sampled receipt as a printed thermal receipt (PIL, Windows TrueType fonts).
+
+Every string drawn that matters for the label (merchant, item names, numbers) is taken from the
+`Receipt`, so the label matches the pixels exactly. Item names that do not fit are wrapped, never cut.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from aitra.schema import Receipt
+
+from .spec import Layout
+
+FONT_DIR = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+
+# key -> (regular, bold or None). Only fonts that draw every needed glyph are used (see usable_fonts).
+FONT_FILES: dict[str, tuple[str, str | None]] = {
+    "arial": ("arial.ttf", "arialbd.ttf"),
+    "arial_narrow": ("ARIALN.TTF", "ARIALNB.TTF"),
+    "consolas": ("consola.ttf", "consolab.ttf"),
+    "courier_new": ("cour.ttf", "courbd.ttf"),
+    "lucida_console": ("lucon.ttf", None),
+    "tahoma": ("tahoma.ttf", "tahomabd.ttf"),
+    "verdana": ("verdana.ttf", "verdanab.ttf"),
+    "times": ("times.ttf", "timesbd.ttf"),
+    "segoe_ui": ("segoeui.ttf", "segoeuib.ttf"),
+    "calibri": ("calibri.ttf", "calibrib.ttf"),
+}
+
+DOTS_PER_MM = 8  # 203 dpi thermal head
+PRINT_WIDTH_MM = {58: 48, 80: 72}
+
+
+@lru_cache(maxsize=None)
+def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(path, size)
+
+
+def _font_path(key: str, bold: bool) -> tuple[str, bool]:
+    """Path of the font file and whether bold must be faked with a stroke."""
+    regular, bold_file = FONT_FILES[key]
+    if bold and bold_file and (FONT_DIR / bold_file).exists():
+        return str(FONT_DIR / bold_file), False
+    return str(FONT_DIR / regular), bold
+
+
+@lru_cache(maxsize=None)
+def _missing_glyph(path: str) -> bytes:
+    f = _font(path, 32)
+    return bytes(f.getmask("\ue000"))  # private-use code point: drawn as .notdef
+
+
+def font_supports(key: str, chars: str) -> bool:
+    for bold in (False, True):
+        path, _ = _font_path(key, bold)
+        f = _font(path, 32)
+        notdef = _missing_glyph(path)
+        for c in set(chars) - {" "}:
+            if bytes(f.getmask(c)) == notdef:
+                return False
+    return True
+
+
+def usable_fonts(required_chars: str) -> list[str]:
+    """Installed fonts (regular and bold) that draw every character in ``required_chars``."""
+    out = []
+    for key, (regular, _) in FONT_FILES.items():
+        if (FONT_DIR / regular).exists() and font_supports(key, required_chars):
+            out.append(key)
+    return out
+
+
+def format_money(value: int, num_format: str) -> str:
+    s = f"{value:,}"
+    if num_format == "dot":
+        return s.replace(",", ".")
+    if num_format == "plain":
+        return s.replace(",", "")
+    return s
+
+
+def format_qty(q: float, num_format: str) -> str:
+    if float(q).is_integer():
+        return str(int(q))
+    s = f"{q:g}"
+    return s.replace(".", ",") if num_format == "dot" else s
+
+
+@dataclass
+class _Seg:
+    text: str
+    x: float
+    anchor: str  # l | r | m (horizontal; text top at the row's y)
+    bold: bool = False
+
+
+@dataclass
+class _Row:
+    segs: list[_Seg]
+    scale: float = 1.0
+    rule: str | None = None  # separator character filling the width
+
+
+class _Pen:
+    def __init__(self, layout: Layout):
+        self.layout = layout
+        self.width = PRINT_WIDTH_MM[layout.paper_mm] * DOTS_PER_MM + 2 * 12
+        self.margin = 12
+        self.right = self.width - self.margin
+
+    def font(self, bold: bool = False, scale: float = 1.0) -> tuple[ImageFont.FreeTypeFont, bool]:
+        path, fake_bold = _font_path(self.layout.font, bold)
+        return _font(path, round(self.layout.font_px * scale)), fake_bold
+
+    def length(self, text: str, bold: bool = False, scale: float = 1.0) -> float:
+        f, fake = self.font(bold, scale)
+        return f.getlength(text) + (1 if fake else 0)
+
+    def wrap(self, text: str, max_w: float, bold: bool = False, scale: float = 1.0) -> list[str]:
+        lines, cur = [], ""
+        for word in text.split(" "):
+            cand = f"{cur} {word}" if cur else word
+            if self.length(cand, bold, scale) <= max_w:
+                cur = cand
+                continue
+            if cur:
+                lines.append(cur)
+            cur = word
+            while self.length(cur, bold, scale) > max_w and len(cur) > 1:  # break an over-long word
+                cut = len(cur)
+                while cut > 1 and self.length(cur[:cut], bold, scale) > max_w:
+                    cut -= 1
+                lines.append(cur[:cut])
+                cur = cur[cut:]
+        if cur:
+            lines.append(cur)
+        return lines
+
+
+def _layout_rows(r: Receipt, L: Layout, pen: _Pen) -> tuple[list[_Row], dict]:
+    rows: list[_Row] = []
+    info: dict = {}
+    lab = L.labels
+    money = lambda v: format_money(v, L.num_format)  # noqa: E731
+    center = pen.width / 2
+    usable = pen.right - pen.margin
+    gap = pen.length("  ")
+
+    def centered(text: str, bold=False, scale=1.0):
+        for line in pen.wrap(text, usable, bold, scale):
+            rows.append(_Row([_Seg(line, center, "m", bold)], scale))
+
+    def rule():
+        rows.append(_Row([], rule=L.separator))
+
+    def pair(label: str, value: str, bold=False, scale=1.0):
+        if pen.length(label, bold, scale) + pen.length(value, bold, scale) + gap > usable:
+            rows.append(_Row([_Seg(label, pen.margin, "l", bold)], scale))
+            rows.append(_Row([_Seg(value, pen.right, "r", bold)], scale))
+        else:
+            rows.append(_Row([_Seg(label, pen.margin, "l", bold), _Seg(value, pen.right, "r", bold)], scale))
+
+    # Header
+    if r.merchant:
+        centered(r.merchant, bold=True, scale=1.3)
+    if L.title:
+        centered(L.title, bold=True, scale=1.1)
+    rows.append(_Row([_Seg(L.date_line, pen.margin, "l")]))
+    if L.table_line:
+        rows.append(_Row([_Seg(L.table_line, pen.margin, "l")]))
+    rule()
+
+    # Items
+    show_unit = any(it.unit_price is not None for it in r.items)
+    amount_w = max([pen.length(money(it.amount)) for it in r.items] + [pen.length(lab["amount"])])
+    qty_w = max([pen.length(format_qty(it.quantity, L.num_format)) for it in r.items] + [pen.length(lab["qty"])])
+    unit_w = max([pen.length(money(it.unit_price)) for it in r.items if it.unit_price is not None]
+                 + [pen.length(lab["unit_price"])]) if show_unit else 0
+    amount_x = pen.right
+    unit_x = amount_x - amount_w - gap
+    qty_x = (unit_x - unit_w - gap) if show_unit else unit_x
+    name_w = qty_x - qty_w - gap - pen.margin
+    style = L.item_style
+    if style == "columns" and name_w < 0.35 * usable:
+        style = "two_line"
+    info["item_style_effective"] = style
+
+    if L.show_header_row:
+        if style == "columns":
+            segs = [_Seg(lab["item"], pen.margin, "l", True), _Seg(lab["qty"], qty_x, "r", True)]
+            if show_unit:
+                segs.append(_Seg(lab["unit_price"], unit_x, "r", True))
+            segs.append(_Seg(lab["amount"], amount_x, "r", True))
+        else:
+            segs = [_Seg(lab["item"], pen.margin, "l", True), _Seg(lab["amount"], amount_x, "r", True)]
+        rows.append(_Row(segs))
+        rule()
+
+    indent = pen.margin + pen.length("    ")
+    for it in r.items:
+        q = format_qty(it.quantity, L.num_format)
+        if style == "columns":
+            lines = pen.wrap(it.name, name_w)
+            segs = [_Seg(lines[0], pen.margin, "l"), _Seg(q, qty_x, "r")]
+            if it.unit_price is not None:
+                segs.append(_Seg(money(it.unit_price), unit_x, "r"))
+            segs.append(_Seg(money(it.amount), amount_x, "r"))
+            rows.append(_Row(segs))
+            rows.extend(_Row([_Seg(line, pen.margin, "l")]) for line in lines[1:])
+        else:
+            for line in pen.wrap(it.name, usable):
+                rows.append(_Row([_Seg(line, pen.margin, "l")]))
+            left = f"{q} x {money(it.unit_price)}" if it.unit_price is not None else f"x{q}"
+            rows.append(_Row([_Seg(left, indent, "l"), _Seg(money(it.amount), amount_x, "r")]))
+    rule()
+
+    # Totals
+    cur = L.currency_suffix
+    if r.subtotal is not None:
+        pair(lab["subtotal"], money(r.subtotal) + cur)
+    if r.discount:
+        pair(f"{lab['discount']} {L.discount_pct}%", "-" + money(r.discount) + cur)
+    if r.service_fee:
+        pair(f"{lab['service_fee']} {L.service_pct}%", money(r.service_fee) + cur)
+    if L.vat_mode == "added":
+        pair(f"{lab['vat']} {L.vat_rate}%", money(r.vat) + cur)
+    pair(lab["total"], money(r.total) + cur, bold=True, scale=1.15)
+    if L.vat_mode in ("included", "included_noline"):
+        centered(f"({lab['vat_included_note']})")
+    if L.vat_mode == "included":
+        pair(f"{lab['vat']} {L.vat_rate}%", money(r.vat))
+    if L.footer:
+        rule()
+        centered(L.footer)
+    return rows, info
+
+
+def render_receipt(r: Receipt, layout: Layout, ink: int = 25, paper: int = 250) -> tuple[Image.Image, dict]:
+    """Clean grayscale render of the receipt; returns the image and layout facts for the metadata."""
+    pen = _Pen(layout)
+    rows, info = _layout_rows(r, layout, pen)
+    line_gap = round(layout.font_px * 0.35)
+
+    def row_h(row: _Row) -> int:
+        return round(layout.font_px * row.scale) + line_gap
+
+    top = 20
+    height = top + sum(row_h(row) for row in rows) + 30
+    img = Image.new("L", (pen.width, height), paper)
+    draw = ImageDraw.Draw(img)
+    y = top
+    for row in rows:
+        if row.rule:
+            f, _ = pen.font()
+            n = max(1, int((pen.right - pen.margin) / max(1.0, f.getlength(row.rule))))
+            draw.text((pen.width / 2, y), row.rule * n, font=f, fill=ink, anchor="ma")
+        for seg in row.segs:
+            f, fake_bold = pen.font(seg.bold, row.scale)
+            draw.text((seg.x, y), seg.text, font=f, fill=ink, anchor=seg.anchor + "a",
+                      stroke_width=1 if fake_bold else 0, stroke_fill=ink)
+        y += row_h(row)
+    info.update(width=pen.width, height=height, rows=len(rows))
+    return img, info
