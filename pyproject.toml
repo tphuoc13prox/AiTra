@@ -26,7 +26,9 @@ app = [
     "uvicorn==0.55.0",
     "python-multipart==0.0.34",
 ]
-eval = []
+eval = [
+    "numpy==2.4.6",  # bootstrap; already in the env (torch dependency)
+]
 dev = ["pytest>=8", "hypothesis>=6.170.32", "httpx==0.29.0"]
 
 [tool.setuptools.packages.find]

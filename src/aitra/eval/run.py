@@ -1,0 +1,332 @@
+"""Eval runner: score predictions against labels, with bootstrap CIs and paired gains.
+
+Examples (run from the worktree root with PYTHONPATH=src):
+
+    python -m aitra.eval.run reader --name reader-zs-synth-dev \\
+        --gold D:/AiTraData/synthetic/dev/labels \\
+        --system finetuned=D:/AiTraData/synthetic/dev/pred/ft --baseline zeroshot=D:/.../pred/zs
+
+    # real test set (ADR-0003): gate, who and manifest are required; the run is logged and
+    # refused if this gate and component were already scored
+    python -m aitra.eval.run reader --name gate2-reader --gate gate2 --who "S1+S5" \\
+        --manifest results/test-set/manifest-A.json --gold D:/AiTraData/real/labels \\
+        --system finetuned=D:/AiTraData/real/predictions/gate2/ft \\
+        --baseline zeroshot=D:/AiTraData/real/predictions/gate2/zs \\
+        --baseline ocr_regex=D:/AiTraData/real/predictions/gate2/ocr
+
+Gold formats
+  reader : folder of aitra-label/1 files, or JSONL lines {"id", "receipt"}
+  parser : folder of aitra-label/1 files, or JSONL lines {"id", "split", "items" | "n_items"}
+  e2e    : folder or JSONL of {"id", "amounts": {person: vnd}} or SplitResult-like {"shares": [...]}
+Prediction formats: folder of <id>.json or JSONL lines {"id", ...}; a missing or invalid
+prediction counts as a failure. e2e predictions may carry "latency_s".
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from aitra.eval import bootstrap as bs
+from aitra.eval.labels import LabelRecord, read_records
+from aitra.eval.looklog import LOOK_LOG, is_real_path, log_look, previous_runs
+from aitra.eval.manifest import load_manifest, paths_in, verify_manifest
+from aitra.eval.metrics import (
+    ITEM_KEYS,
+    parse_amounts,
+    parse_receipt,
+    parse_split,
+    score_bill,
+    score_receipt,
+    score_split,
+)
+from aitra.paths import REAL_DIR, REPO_ROOT, RESULTS_DIR
+from aitra.provenance import provenance
+
+RESULT_FORMAT = "aitra-eval/1"
+
+
+@dataclass
+class MetricDef:
+    name: str
+    fn: Callable[[list[str]], bs.Metric]  # columns -> metric
+    higher_is_better: bool = True
+
+
+def _c(cols: list[str], name: str) -> int:
+    return cols.index(name)
+
+
+def _metric_defs(component: str) -> tuple[str, list[MetricDef]]:
+    if component == "reader":
+        defs = []
+        for key in ITEM_KEYS:
+            defs.append(MetricDef(f"item_f1_{key}", lambda c, k=key: bs.micro_f1(
+                _c(c, f"{k}_tp"), _c(c, f"{k}_pred"), _c(c, f"{k}_gold"))))
+        defs += [
+            MetricDef("item_precision_strict", lambda c: bs.ratio(_c(c, "strict_tp"), _c(c, "strict_pred"))),
+            MetricDef("item_recall_strict", lambda c: bs.ratio(_c(c, "strict_tp"), _c(c, "strict_gold"))),
+            MetricDef("total_match_rate", lambda c: bs.mean(_c(c, "total_match"))),
+            MetricDef("unit_price_acc", lambda c: bs.ratio(_c(c, "unit_price_ok"), _c(c, "unit_price_n"))),
+            MetricDef("parse_fail_rate", lambda c: bs.mean(_c(c, "parse_fail")), higher_is_better=False),
+        ]
+        return "item_f1_strict", defs
+    if component == "parser":
+        return "exact_match", [
+            MetricDef("exact_match", lambda c: bs.mean(_c(c, "exact"))),
+            MetricDef("item_assignment_acc", lambda c: bs.ratio(_c(c, "items_ok"), _c(c, "items_n"))),
+            MetricDef("people_acc", lambda c: bs.mean(_c(c, "people_ok"))),
+            MetricDef("treats_acc", lambda c: bs.mean(_c(c, "treats_ok"))),
+            MetricDef("parse_fail_rate", lambda c: bs.mean(_c(c, "parse_fail")), higher_is_better=False),
+        ]
+    if component == "e2e":
+        return "bills_all_within_1000", [
+            MetricDef("bills_all_within_1000", lambda c: bs.mean(_c(c, "bill_ok"))),
+            MetricDef("persons_within_1000", lambda c: bs.ratio(_c(c, "persons_within"), _c(c, "gold_persons_n"))),
+            MetricDef("mean_abs_err_per_person_vnd", lambda c: bs.ratio(_c(c, "abs_err_sum"), _c(c, "persons_n")),
+                      higher_is_better=False),
+            MetricDef("fail_rate", lambda c: bs.mean(_c(c, "fail")), higher_is_better=False),
+        ]
+    raise ValueError(component)
+
+
+# --------------------------------------------------------------------------------------------
+# Loading gold
+# --------------------------------------------------------------------------------------------
+
+
+def load_gold(component: str, path: Path, ids: list[str] | None) -> dict[str, Any]:
+    """id -> gold object: Receipt (reader), (SplitInstruction, n_items) (parser), amounts (e2e)."""
+    raw = read_records(path)
+    if ids is not None:
+        missing = [i for i in ids if i not in raw]
+        if missing:
+            raise SystemExit(f"{len(missing)} manifest ids have no gold record in {path}")
+        raw = {i: raw[i] for i in ids}
+    out: dict[str, Any] = {}
+    for i, rec in raw.items():
+        if component in ("reader", "parser") and isinstance(rec, dict) and "label_format" in rec:
+            lab = LabelRecord.model_validate(rec)
+            if lab.exclude:
+                continue
+            if component == "reader":
+                if lab.receipt is None:
+                    raise SystemExit(f"gold {i}: label has no receipt")
+                out[i] = lab.receipt
+            else:
+                if lab.receipt is None or lab.split is None:
+                    raise SystemExit(f"gold {i}: label has no receipt or split")
+                out[i] = (lab.split, len(lab.receipt.items))
+        elif component == "reader":
+            r = parse_receipt(rec)
+            if r is None:
+                raise SystemExit(f"gold {i}: invalid receipt")
+            out[i] = r
+        elif component == "parser":
+            s = parse_split(rec)
+            n = rec.get("n_items", len(rec.get("items") or []))
+            if s is None or not n:
+                raise SystemExit(f"gold {i}: needs a valid split and items/n_items")
+            out[i] = (s, int(n))
+        else:
+            a = parse_amounts(rec)
+            if a is None:
+                raise SystemExit(f"gold {i}: needs amounts or shares")
+            out[i] = a
+    if not out:
+        raise SystemExit(f"no gold units found in {path}")
+    return out
+
+
+# --------------------------------------------------------------------------------------------
+# Scoring
+# --------------------------------------------------------------------------------------------
+
+
+def score_system(component: str, gold: dict[str, Any], pred_path: Path) -> dict[str, Any]:
+    preds = read_records(pred_path)
+    rows, extras, latency = [], [], []
+    missing = 0
+    for i, g in gold.items():
+        rec = preds.get(i)
+        missing += rec is None
+        if component == "reader":
+            row = score_receipt(parse_receipt(rec), g)
+        elif component == "parser":
+            split, n = g
+            row = score_split(parse_split(rec), split, n)
+        else:
+            row = score_bill(parse_amounts(rec), g)
+            extras.extend(row.pop("_errors"))
+            lat = rec.get("latency_s") if isinstance(rec, dict) else None
+            latency.append(float(lat) if isinstance(lat, (int, float)) else np.nan)
+        rows.append(row)
+    cols = list(rows[0])
+    return {
+        "cols": cols,
+        "stats": np.array([[r[c] for c in cols] for r in rows], dtype=float),
+        "missing_predictions": missing,
+        "person_errors": extras,
+        "latency": np.array(latency, dtype=float),
+    }
+
+
+def summarize(component: str, scored: dict[str, Any], B: int, seed: int) -> dict[str, Any]:
+    _, defs = _metric_defs(component)
+    out = {d.name: {**bs.bootstrap_ci(scored["stats"], d.fn(scored["cols"]), B, seed).as_dict(),
+                    "higher_is_better": d.higher_is_better} for d in defs}
+    if component == "e2e":
+        if scored["person_errors"]:
+            out["median_abs_err_per_person_vnd"] = {"value": float(np.median(scored["person_errors"])),
+                                                    "higher_is_better": False, "ci": "not bootstrapped"}
+        lat = scored["latency"]
+        if len(lat) and not np.isnan(lat).any():
+            col = lat[:, None]
+            for name, m in (("latency_median_s", bs.median(0)), ("latency_p90_s", bs.quantile(0, 0.9)),
+                            ("latency_mean_s", bs.mean(0))):
+                out[name] = {**bs.bootstrap_ci(col, m, B, seed).as_dict(), "higher_is_better": False}
+        elif len(lat):
+            out["latency_note"] = f"{int(np.isnan(lat).sum())} bills without latency_s; latency not reported"
+    return out
+
+
+def gains(component: str, sys_scored: dict, base_scored: dict, B: int, seed: int) -> dict[str, Any]:
+    _, defs = _metric_defs(component)
+    return {d.name: {**bs.paired_gain_ci(sys_scored["stats"], base_scored["stats"], d.fn(sys_scored["cols"]),
+                                         B, seed).as_dict(), "higher_is_better": d.higher_is_better}
+            for d in defs}
+
+
+# --------------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------------
+
+
+def _named(values: list[str], flag: str) -> list[tuple[str, Path]]:
+    out = []
+    for v in values:
+        if "=" not in v:
+            raise SystemExit(f"{flag} expects NAME=PATH, got {v!r}")
+        name, path = v.split("=", 1)
+        out.append((name.strip(), Path(path)))
+    return out
+
+
+def _relpath(p: Path) -> str:
+    try:
+        return Path(p).resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return Path(p).as_posix()
+
+
+def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Path = REAL_DIR) -> dict:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("component", choices=["reader", "parser", "e2e"])
+    ap.add_argument("--name", required=True, help="experiment name; default output results/<name>/<component>.json")
+    ap.add_argument("--gold", required=True, type=Path)
+    ap.add_argument("--system", required=True, help="candidate system NAME=PATH")
+    ap.add_argument("--baseline", action="append", default=[], help="baseline NAME=PATH (repeatable)")
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--B", type=int, default=bs.B_DEFAULT)
+    ap.add_argument("--seed", type=int, default=bs.SEED_DEFAULT)
+    real = ap.add_argument_group("real test set (ADR-0003)")
+    real.add_argument("--gate", help="e.g. gate2, gate3, e2e")
+    real.add_argument("--who", help="who runs it, e.g. 'S1+S5'")
+    real.add_argument("--manifest", type=Path, help="results/test-set/manifest-<batch>.json")
+    real.add_argument("--rerun-reason", help="only for a crash or wrong path before any metric was seen")
+    args = ap.parse_args(argv)
+
+    (sys_name, sys_path), = _named([args.system], "--system")
+    baselines = _named(args.baseline, "--baseline")
+    inputs = [args.gold, sys_path] + [p for _, p in baselines]
+    out_path = args.out or RESULTS_DIR / args.name / f"{args.component}.json"
+
+    is_real = args.manifest is not None or any(is_real_path(p, real_dir) for p in inputs)
+    manifest_info, ids = None, None
+    if is_real:
+        if not (args.gate and args.who and args.manifest):
+            raise SystemExit("real test set: --gate, --who and --manifest are required (ADR-0003)")
+        tag = f"eval:{args.component}"
+        prev = previous_runs(args.gate, tag, look_log)
+        if prev and not args.rerun_reason:
+            raise SystemExit(f"{args.gate} {args.component} was already scored on {prev[-1]['date_utc']}; "
+                             "the real set is run once per gate (use --rerun-reason only after a crash)")
+        if out_path.exists():
+            raise SystemExit(f"{out_path} exists; real-set results are never overwritten")
+        manifest = load_manifest(args.manifest)
+        problems = verify_manifest(manifest)
+        if problems:
+            raise SystemExit(f"manifest check failed ({len(problems)} problems), first: {problems[0]}")
+        manifest_info = {"path": _relpath(args.manifest), "batch": manifest["batch"],
+                         "list_sha256": manifest["list_sha256"]}
+        gold_rel = None
+        try:
+            gold_rel = args.gold.resolve().relative_to(Path(manifest["root"]).resolve()).as_posix()
+        except ValueError:
+            pass
+        ids = None if (args.gold.is_file() and gold_rel in paths_in(manifest)) else manifest["ids"]
+        what = f"{tag} system={sys_name} baselines={','.join(n for n, _ in baselines) or '-'}"
+        if args.rerun_reason:
+            what += f" RERUN: {args.rerun_reason}"
+        log_look(args.who, what, args.gate, manifest=manifest_info["path"], result=_relpath(out_path),
+                 log_path=look_log)
+
+    gold = load_gold(args.component, args.gold, ids)
+    primary, _ = _metric_defs(args.component)
+    scored = {sys_name: score_system(args.component, gold, sys_path)}
+    for name, path in baselines:
+        scored[name] = score_system(args.component, gold, path)
+
+    result: dict[str, Any] = {
+        "result_format": RESULT_FORMAT,
+        "name": args.name,
+        "component": args.component,
+        "gate": args.gate,
+        "real_test_set": is_real,
+        "manifest": manifest_info,
+        "n_units": len(gold),
+        "primary_metric": primary,
+        "candidate": sys_name,
+        "systems": {n: summarize(args.component, s, args.B, args.seed) for n, s in scored.items()},
+        "missing_predictions": {n: s["missing_predictions"] for n, s in scored.items()},
+        "gains": {},
+        "pass_rule": f"95% paired-bootstrap CI lower bound of ({sys_name} - baseline) on {primary} > 0",
+        "pass_rule_met": {},
+        # ids and numbers only: no item names, merchants, sentences or person names (ADR-0003 section 6)
+        "per_unit": {"ids": list(gold), **{n: {"cols": s["cols"], "rows": s["stats"].tolist()}
+                                           for n, s in scored.items()}},
+    }
+    for name, _ in baselines:
+        g = gains(args.component, scored[sys_name], scored[name], args.B, args.seed)
+        result["gains"][f"{sys_name} - {name}"] = g
+        result["pass_rule_met"][name] = g[primary]["ci_low"] > 0
+    config = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
+    result["provenance"] = provenance(config, args.seed)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    _print_summary(result, out_path)
+    return result
+
+
+def _print_summary(result: dict, out_path: Path) -> None:
+    p = result["primary_metric"]
+    print(f"{result['component']} n={result['n_units']} -> {out_path}")
+    for name, m in result["systems"].items():
+        v = m[p]
+        print(f"  {name:>14}: {p} = {v['value']:.3f} [{v['ci_low']:.3f}, {v['ci_high']:.3f}]")
+    for name, g in result["gains"].items():
+        v = g[p]
+        print(f"  {name:>14}: gain = {v['value']:+.3f} [{v['ci_low']:+.3f}, {v['ci_high']:+.3f}]")
+    for name, ok in result["pass_rule_met"].items():
+        print(f"  pass rule vs {name}: {'met' if ok else 'NOT met'}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AiTra Labeler</title>
+<style>
+  :root { --bg:#f6f6f4; --panel:#fff; --line:#ddd; --ink:#222; --mute:#777; --ok:#1a7f37; --warn:#9a6700; --err:#c62828; --acc:#0b62c4; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); height:100vh; display:grid; grid-template-columns:minmax(150px,210px) 1fr minmax(420px,560px); }
+  #list { border-right:1px solid var(--line); overflow:auto; background:var(--panel); }
+  #list h1 { font-size:15px; margin:10px; }
+  #list .cfg { font-size:11px; color:var(--mute); margin:0 10px 8px; word-break:break-all; }
+  #list .it { padding:5px 10px; cursor:pointer; display:flex; gap:6px; align-items:center; border-bottom:1px solid #f0f0f0; }
+  #list .it.sel { background:#e8f0fb; }
+  .dot { width:10px; height:10px; border-radius:50%; flex:none; background:#ccc; }
+  .dot.complete { background:var(--ok);} .dot.partial,.dot.draft { background:#e3a008;} .dot.excluded { background:#999; } .dot.broken { background:var(--err); }
+  #viewer { overflow:auto; position:relative; background:#333; }
+  #viewer .tools { position:sticky; top:0; z-index:2; display:flex; gap:4px; padding:6px; background:rgba(0,0,0,.5); }
+  #viewer .tools button { background:#fff; }
+  #imgwrap { padding:8px; }
+  #img { display:block; transform-origin:center center; max-width:none; }
+  #form { overflow:auto; background:var(--panel); border-left:1px solid var(--line); padding:10px 12px 0; }
+  h2 { font-size:14px; margin:16px 0 6px; border-bottom:1px solid var(--line); padding-bottom:3px; }
+  label.f { display:grid; grid-template-columns:120px 1fr; align-items:center; gap:6px; margin:3px 0; }
+  input, textarea, select { font:inherit; padding:3px 5px; border:1px solid #bbb; border-radius:3px; }
+  input.num { text-align:right; }
+  table { border-collapse:collapse; width:100%; }
+  td, th { border:1px solid var(--line); padding:2px; text-align:left; font-weight:normal; }
+  th { background:#fafafa; font-size:12px; color:var(--mute); }
+  #items input { width:100%; border:none; }
+  #items td.n { width:26px; text-align:center; color:var(--mute); }
+  button { font:inherit; padding:3px 8px; border:1px solid #aaa; border-radius:3px; background:#f4f4f4; cursor:pointer; }
+  button.primary { background:var(--acc); color:#fff; border-color:var(--acc); }
+  #matrix td { text-align:center; } #matrix td.nm { text-align:left; max-width:170px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  #matrix input.w { width:34px; font-size:11px; padding:1px; }
+  .def { color:var(--mute); font-size:11px; }
+  #msgs div { margin:2px 0; } .err { color:var(--err); } .warn { color:var(--warn); } .okm { color:var(--ok); }
+  #bar { position:sticky; bottom:0; margin:16px -12px 0; background:#fff; border-top:1px solid var(--line); padding:8px 12px; display:flex; gap:6px; align-items:center; }
+  #lock { background:#fff3cd; padding:6px; border:1px solid #e3a008; margin-bottom:6px; display:none; }
+  .hint { font-size:12px; color:var(--mute); }
+  .sum { font-size:12px; margin-top:4px; }
+</style>
+</head>
+<body>
+<div id="list"><h1>AiTra Labeler</h1><div class="cfg" id="cfg"></div><div id="items-list"></div></div>
+<div id="viewer">
+  <div class="tools">
+    <button onclick="zoom(1.25)">＋</button><button onclick="zoom(0.8)">－</button>
+    <button onclick="fit()">Vừa khung</button><button onclick="rotate()">Xoay 90°</button>
+  </div>
+  <div id="imgwrap"><img id="img" alt=""></div>
+</div>
+<div id="form">
+  <div id="lock">🔒 Nhãn này đã được hash vào manifest test set: chỉ xem, không sửa (ADR-0003).</div>
+  <div id="title" style="font-weight:600"></div>
+
+  <h2>Hóa đơn (Receipt)</h2>
+  <label class="f">Tên quán<input id="merchant"></label>
+  <table id="items"><thead><tr><th>#</th><th>Tên món (đúng như in)</th><th style="width:60px">SL</th><th style="width:90px">Đơn giá</th><th style="width:100px">Thành tiền</th><th style="width:26px"></th></tr></thead><tbody></tbody></table>
+  <div style="margin-top:4px"><button onclick="addItem()">+ Thêm món</button> <span class="hint">Tiền: gõ 65000, 65.000 hoặc 65k. SL: 1, 2, 0,5.</span></div>
+  <label class="f">Tạm tính<input id="subtotal" class="num" placeholder="(nếu có in)"></label>
+  <label class="f">Giảm giá<input id="discount" class="num" placeholder="0"></label>
+  <label class="f">Phí phục vụ<input id="service_fee" class="num" placeholder="0"></label>
+  <label class="f">VAT<input id="vat" class="num" placeholder="0"></label>
+  <label class="f">Giá đã gồm VAT<input id="vat_included" type="checkbox" style="justify-self:start"></label>
+  <label class="f">Tổng thanh toán<input id="total" class="num"></label>
+  <div class="sum" id="sum"></div>
+
+  <div id="splitsec">
+  <h2>Câu chia tiền và cách chia (SplitInstruction)</h2>
+  <textarea id="sentence" rows="2" style="width:100%" placeholder="VD: Phước với Khôi chia đôi lẩu, bia của Nam, Khôi bao trà đá"></textarea>
+  <label class="f">Người (cách nhau bằng dấu phẩy)<input id="people" placeholder="Phước, Khôi, Nam"></label>
+  <div class="hint">Tick người dùng món. Món không tick ai thì chia cho nhóm "mặc định" bên dưới. Ô số nhỏ = tỉ lệ (VD 2 lon vs 1 lon).</div>
+  <table id="matrix"></table>
+  <div style="margin-top:6px">Món không tick thì chia cho: <span id="defaults"></span></div>
+  <div style="margin-top:8px"><b>Bao (treat)</b> <button onclick="addTreat()">+ Thêm</button>
+    <div class="hint">"Người trả" trả phần của những người được tick (không tick = tất cả). Món: "tất cả" hoặc số món, VD "1,3".</div>
+    <div id="treats"></div></div>
+  </div>
+
+  <h2>Khác</h2>
+  <label class="f">Loại khỏi test set<input id="exclude" type="checkbox" style="justify-self:start"></label>
+  <label class="f">Lý do loại<input id="exclude_reason" placeholder="VD: không phải hóa đơn quán ăn"></label>
+  <label class="f">Ghi chú<input id="notes"></label>
+  <div id="msgs"></div>
+  <div id="bar">
+  <button class="primary" onclick="save(false)">Lưu (Ctrl+S)</button>
+  <button onclick="save(true)">Lưu &amp; ảnh tiếp (Ctrl+Enter)</button>
+  <button onclick="check()">Kiểm tra</button>
+  <span id="status" class="hint"></span>
+</div>
+</div>
+
+<script>
+let CFG = {}, IMAGES = [], cur = null, locked = false, dirty = false;
+let S = blank();
+let rot = 0, scale = 1;
+const $ = id => document.getElementById(id);
+
+function blank() {
+  return { items: [{name:"", quantity:"1", unit_price:"", amount:""}], people: [], matrix: {}, defaults: null, treats: [] };
+}
+function money(s) {
+  s = String(s ?? "").trim().toLowerCase();
+  if (!s) return null;
+  const k = s.endsWith("k");
+  if (k) { const v = parseFloat(s.slice(0, -1).replace(",", ".")); return isNaN(v) ? NaN : Math.round(v * 1000); }
+  const d = s.replace(/[^\d]/g, "");
+  return d ? parseInt(d, 10) : NaN;
+}
+function qty(s) { s = String(s ?? "").trim().replace(",", "."); return s ? parseFloat(s) : 1; }
+function fmt(n) { return (n ?? 0).toLocaleString("vi-VN"); }
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)} : {});
+  return r.json();
+}
+
+async function loadState(keep) {
+  const st = await api("/api/state");
+  CFG = st.config; IMAGES = st.images;
+  $("cfg").innerHTML = `ảnh: ${esc(CFG.images)}<br>nhãn: ${esc(CFG.labels)}` +
+    (st.unsupported.length ? `<br><span class="err">Định dạng không hỗ trợ (đổi sang JPG): ${st.unsupported.length} file</span>` : "") +
+    (st.duplicates.length ? `<br><span class="err">Trùng tên: ${esc(st.duplicates.join(", "))}</span>` : "");
+  $("splitsec").style.display = CFG.receipt_only ? "none" : "";
+  const done = IMAGES.filter(i => i.status === "complete" || i.status === "excluded").length;
+  $("items-list").innerHTML = `<div class="cfg">${done}/${IMAGES.length} xong</div>` + IMAGES.map(i =>
+    `<div class="it ${i.stem === cur ? "sel" : ""}" onclick="openImg('${esc(i.stem)}')"><span class="dot ${i.status}"></span>${esc(i.name)}${i.locked ? " 🔒" : ""}</div>`).join("");
+  if (!keep && IMAGES.length && !cur) openImg(IMAGES[0].stem);
+}
+
+async function openImg(stem) {
+  if (dirty && !confirm("Chưa lưu thay đổi. Bỏ qua?")) return;
+  cur = stem; dirty = false; rot = 0;
+  const res = await api("/api/label?stem=" + encodeURIComponent(stem));
+  locked = res.locked;
+  $("lock").style.display = locked ? "block" : "none";
+  fromRecord(res.record);
+  $("title").textContent = stem + (res.source === "draft" ? " (bản nháp)" : res.source === "new" ? " (mới)" : "");
+  $("img").onload = fit;
+  $("img").src = "/image?stem=" + encodeURIComponent(stem) + "&t=" + Date.now();
+  $("msgs").innerHTML = ""; $("status").textContent = "";
+  document.querySelectorAll("#form input, #form textarea, #form select, #form button").forEach(e => e.disabled = locked);
+  loadState(true);
+}
+
+function fromRecord(rec) {
+  S = blank();
+  const r = rec?.receipt;
+  const v = (id, x) => $(id).value = (x ?? "") === "" ? "" : x;
+  v("merchant", r?.merchant); v("subtotal", r?.subtotal); v("total", r?.total);
+  v("discount", r?.discount || ""); v("service_fee", r?.service_fee || ""); v("vat", r?.vat || "");
+  $("vat_included").checked = !!r?.vat_included;
+  if (r?.items?.length) S.items = r.items.map(it => ({name: it.name, quantity: String(it.quantity).replace(".", ","), unit_price: it.unit_price ?? "", amount: it.amount ?? ""}));
+  $("sentence").value = rec?.sentence ?? "";
+  const sp = rec?.split;
+  if (sp) {
+    S.people = sp.people.slice();
+    for (const a of sp.assignments) {
+      S.matrix[a.item] = {};
+      a.people.forEach((p, j) => S.matrix[a.item][p] = a.weights ? a.weights[j] : 1);
+    }
+    S.defaults = sp.default_people ? new Set(sp.default_people) : null;
+    S.treats = sp.treats.map(t => ({payer: t.payer, covers: t.covers ? t.covers.slice() : [], items: t.items ? t.items.map(i => i + 1).join(",") : "tất cả"}));
+  }
+  $("people").value = S.people.join(", ");
+  $("exclude").checked = !!rec?.exclude; v("exclude_reason", rec?.exclude_reason); v("notes", rec?.notes);
+  renderItems(); renderSplit(); renderSum();
+}
+
+function renderItems() {
+  $("items").tBodies[0].innerHTML = S.items.map((it, i) => `<tr>
+    <td class="n">${i + 1}</td>
+    <td><input data-i="${i}" data-k="name" value="${esc(it.name)}"></td>
+    <td><input data-i="${i}" data-k="quantity" class="num" value="${esc(it.quantity)}"></td>
+    <td><input data-i="${i}" data-k="unit_price" class="num" value="${esc(it.unit_price)}"></td>
+    <td><input data-i="${i}" data-k="amount" class="num" value="${esc(it.amount)}"></td>
+    <td><button title="Xóa" onclick="delItem(${i})">×</button></td></tr>`).join("");
+  document.querySelectorAll("#items input").forEach(e => {
+    e.oninput = () => { S.items[+e.dataset.i][e.dataset.k] = e.value; dirty = true; renderSum(); if (e.dataset.k === "name") renderSplit(); };
+    e.onkeydown = ev => { if (ev.key === "Enter" && !ev.ctrlKey && +e.dataset.i === S.items.length - 1 && e.dataset.k === "amount") { addItem(); ev.preventDefault(); } };
+  });
+}
+function addItem() {
+  S.items.push({name:"", quantity:"1", unit_price:"", amount:""}); dirty = true; renderItems(); renderSplit();
+  const ins = document.querySelectorAll(`#items input[data-k=name]`); ins[ins.length - 1].focus();
+}
+function delItem(i) {
+  S.items.splice(i, 1);
+  const m = {}; for (const [k, v] of Object.entries(S.matrix)) { const j = +k; if (j < i) m[j] = v; else if (j > i) m[j - 1] = v; }
+  S.matrix = m; dirty = true; renderItems(); renderSplit(); renderSum();
+}
+
+function renderSum() {
+  const amts = S.items.map(it => money(it.amount)).filter(x => Number.isFinite(x));
+  const sum = amts.reduce((a, b) => a + b, 0);
+  const g = id => money($(id).value) || 0;
+  const exp = sum - g("discount") + g("service_fee") + ($("vat_included").checked ? 0 : g("vat"));
+  const tot = money($("total").value);
+  let s = `Tổng các món: <b>${fmt(sum)}</b> · món − giảm + phí${$("vat_included").checked ? "" : " + VAT"} = <b>${fmt(exp)}</b>`;
+  if (Number.isFinite(tot)) s += exp === tot ? ` <span class="okm">= tổng in ✓</span>` : ` <span class="warn">≠ tổng in ${fmt(tot)} (lệch ${fmt(tot - exp)})</span>`;
+  $("sum").innerHTML = s;
+}
+
+function renderSplit() {
+  if (CFG.receipt_only) return;
+  const P = S.people;
+  let h = `<tr><th>#</th><th>Món</th>${P.map(p => `<th>${esc(p)}</th>`).join("")}<th>Tất cả</th></tr>`;
+  S.items.forEach((it, i) => {
+    const row = S.matrix[i] || {};
+    const any = Object.keys(row).length > 0;
+    h += `<tr><td>${i + 1}</td><td class="nm" title="${esc(it.name)}">${esc(it.name) || "<i>(chưa có tên)</i>"}${any ? "" : ' <span class="def">→ mặc định</span>'}</td>` +
+      P.map(p => { const on = p in row; return `<td><input type="checkbox" data-i="${i}" data-p="${esc(p)}" ${on ? "checked" : ""}>` +
+        (on ? `<input class="w" data-wi="${i}" data-p="${esc(p)}" value="${row[p]}">` : "") + `</td>`; }).join("") +
+      `<td><button data-all="${i}">✓</button></td></tr>`;
+  });
+  $("matrix").innerHTML = P.length ? h : `<tr><td class="hint">Nhập tên người trước.</td></tr>`;
+  document.querySelectorAll("#matrix input[type=checkbox]").forEach(e => e.onchange = () => {
+    const i = +e.dataset.i, p = e.dataset.p; S.matrix[i] = S.matrix[i] || {};
+    if (e.checked) S.matrix[i][p] = 1; else delete S.matrix[i][p];
+    if (!Object.keys(S.matrix[i]).length) delete S.matrix[i];
+    dirty = true; renderSplit();
+  });
+  document.querySelectorAll("#matrix input.w").forEach(e => e.oninput = () => { S.matrix[+e.dataset.wi][e.dataset.p] = parseFloat(e.value.replace(",", ".")); dirty = true; });
+  document.querySelectorAll("#matrix button[data-all]").forEach(b => b.onclick = () => {
+    const i = +b.dataset.all; const row = S.matrix[i] || {};
+    if (Object.keys(row).length === P.length) delete S.matrix[i]; else { S.matrix[i] = {}; P.forEach(p => S.matrix[i][p] = 1); }
+    dirty = true; renderSplit();
+  });
+  $("defaults").innerHTML = P.map(p => `<label style="margin-right:8px"><input type="checkbox" data-d="${esc(p)}" ${!S.defaults || S.defaults.has(p) ? "checked" : ""}> ${esc(p)}</label>`).join("") || '<span class="hint">—</span>';
+  document.querySelectorAll("#defaults input").forEach(e => e.onchange = () => {
+    const on = [...document.querySelectorAll("#defaults input")].filter(x => x.checked).map(x => x.dataset.d);
+    S.defaults = on.length === P.length ? null : new Set(on); dirty = true;
+  });
+  renderTreats();
+  if (locked) document.querySelectorAll("#splitsec input, #splitsec button, #splitsec select").forEach(e => e.disabled = true);
+}
+
+function renderTreats() {
+  const P = S.people;
+  $("treats").innerHTML = S.treats.map((t, k) => `<div style="margin:4px 0; padding:4px; border:1px solid var(--line)">
+    Người trả <select data-t="${k}" data-f="payer">${P.map(p => `<option ${p === t.payer ? "selected" : ""}>${esc(p)}</option>`).join("")}</select>
+    trả cho: ${P.map(p => `<label><input type="checkbox" data-t="${k}" data-c="${esc(p)}" ${t.covers.includes(p) ? "checked" : ""}>${esc(p)}</label>`).join(" ")}
+    · món <input data-t="${k}" data-f="items" value="${esc(t.items)}" style="width:70px">
+    <button onclick="S.treats.splice(${k},1); dirty=true; renderTreats()">×</button></div>`).join("");
+  document.querySelectorAll("#treats [data-f]").forEach(e => e.oninput = e.onchange = () => { S.treats[+e.dataset.t][e.dataset.f] = e.value; dirty = true; });
+  document.querySelectorAll("#treats [data-c]").forEach(e => e.onchange = () => {
+    const t = S.treats[+e.dataset.t]; t.covers = t.covers.filter(x => x !== e.dataset.c); if (e.checked) t.covers.push(e.dataset.c); dirty = true;
+  });
+}
+function addTreat() { if (!S.people.length) return alert("Nhập tên người trước."); S.treats.push({payer: S.people[0], covers: [], items: "tất cả"}); dirty = true; renderTreats(); }
+
+$("people").onchange = () => {
+  const P = [...new Set($("people").value.split(",").map(s => s.trim()).filter(Boolean))];
+  S.people = P;
+  for (const k of Object.keys(S.matrix)) { for (const p of Object.keys(S.matrix[k])) if (!P.includes(p)) delete S.matrix[k][p]; if (!Object.keys(S.matrix[k]).length) delete S.matrix[k]; }
+  if (S.defaults) { S.defaults = new Set([...S.defaults].filter(p => P.includes(p))); if (S.defaults.size === P.length) S.defaults = null; }
+  S.treats = S.treats.filter(t => P.includes(t.payer)); S.treats.forEach(t => t.covers = t.covers.filter(p => P.includes(p)));
+  dirty = true; renderSplit();
+};
+["merchant","subtotal","discount","service_fee","vat","vat_included","total","sentence","exclude","exclude_reason","notes"].forEach(id => {
+  $(id).addEventListener("input", () => { dirty = true; renderSum(); }); $(id).addEventListener("change", renderSum);
+});
+
+function toRecord() {
+  const nz = id => { const v = money($(id).value); return v === null ? 0 : v; };
+  const opt = id => money($(id).value);
+  const items = S.items.filter(it => it.name.trim() || String(it.amount).trim()).map(it => ({
+    name: it.name.trim(), quantity: qty(it.quantity),
+    unit_price: money(it.unit_price), amount: money(it.amount)}));
+  const receipt = items.length || $("total").value.trim() ? {
+    merchant: $("merchant").value.trim() || null, items, subtotal: opt("subtotal"),
+    discount: nz("discount"), service_fee: nz("service_fee"), vat: nz("vat"),
+    vat_included: $("vat_included").checked, total: opt("total")} : null;
+  let split = null;
+  if (!CFG.receipt_only && S.people.length) {
+    const assignments = Object.keys(S.matrix).map(Number).sort((a, b) => a - b).filter(i => i < items.length).map(i => {
+      const ps = S.people.filter(p => p in S.matrix[i]); const ws = ps.map(p => S.matrix[i][p]);
+      return {item: i, people: ps, weights: ws.every(w => w === ws[0]) ? null : ws};
+    });
+    const treats = S.treats.map(t => {
+      const s = String(t.items).trim().toLowerCase();
+      const all = !s || s === "tất cả" || s === "tat ca" || s === "all";
+      return {payer: t.payer, covers: t.covers.length ? S.people.filter(p => t.covers.includes(p)) : null,
+              items: all ? null : s.split(/[,; ]+/).filter(Boolean).map(x => parseInt(x, 10) - 1)};
+    });
+    split = {people: S.people, assignments, default_people: S.defaults ? S.people.filter(p => S.defaults.has(p)) : null, treats};
+  }
+  return {receipt, sentence: $("sentence").value.trim() || null, split,
+          exclude: $("exclude").checked, exclude_reason: $("exclude_reason").value.trim() || null,
+          notes: $("notes").value.trim(), labeler: CFG.labeler};
+}
+
+function showMsgs(res) {
+  $("msgs").innerHTML = (res.errors || []).map(e => `<div class="err">✗ ${esc(e)}</div>`).join("") +
+    (res.warnings || []).map(w => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
+    (res.ok && !(res.warnings || []).length ? `<div class="okm">✓ Hợp lệ</div>` : "");
+}
+async function check() { const res = await api("/api/check", {stem: cur, record: toRecord()}); showMsgs(res); return res; }
+async function save(next) {
+  if (locked || !cur) return;
+  const res = await api("/api/save", {stem: cur, record: toRecord()});
+  showMsgs(res);
+  if (!res.ok) { $("status").innerHTML = `<span class="err">Chưa lưu: sửa lỗi đỏ</span>`; return; }
+  dirty = false; $("title").textContent = cur;
+  $("status").innerHTML = `<span class="okm">Đã lưu ${new Date().toLocaleTimeString("vi-VN")}</span>`;
+  await loadState(true);
+  if (next) {
+    const i = IMAGES.findIndex(x => x.stem === cur);
+    const nxt = IMAGES.slice(i + 1).concat(IMAGES.slice(0, i)).find(x => x.status !== "complete" && x.status !== "excluded");
+    if (nxt) openImg(nxt.stem); else $("status").innerHTML += " · Hết ảnh cần gán nhãn 🎉";
+  }
+}
+
+function applyT() { const img = $("img"); img.style.width = (img.naturalWidth * scale) + "px"; img.style.transform = `rotate(${rot}deg)`; }
+function zoom(f) { scale *= f; applyT(); }
+function fit() { const img = $("img"); if (!img.naturalWidth) return; const vw = $("viewer").clientWidth - 16; scale = vw / img.naturalWidth; applyT(); }
+function rotate() { rot = (rot + 90) % 360; applyT(); }
+
+document.addEventListener("keydown", e => {
+  if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); save(false); }
+  if (e.ctrlKey && e.key === "Enter") { e.preventDefault(); save(true); }
+});
+window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+loadState(false);
+</script>
+</body>
+</html>
