@@ -90,7 +90,7 @@ def test_exact_match_invariant_to_representation():
         assignments=[Assignment(item=0, people=["phước"]),
                      Assignment(item=1, people=["Khôi", "phước"], weights=[3, 3])],
     )
-    assert score_split(pred, gold, 2)["exact"] == 1
+    assert score_split(pred, gold, [1, 1])["exact"] == 1
 
 
 def test_default_people_and_weights():
@@ -101,8 +101,8 @@ def test_default_people_and_weights():
                                          Assignment(item=1, people=["A", "C"], weights=[4, 2])])
     diff = SplitInstruction(people=["A", "B", "C"],
                             assignments=[Assignment(item=1, people=["A", "C"])])
-    assert score_split(same, gold, 2)["exact"] == 1
-    r = score_split(diff, gold, 2)
+    assert score_split(same, gold, [1, 1])["exact"] == 1
+    r = score_split(diff, gold, [1, 1])
     assert r["exact"] == 0 and r["items_ok"] == 0 and r["people_ok"] == 1
 
 
@@ -110,24 +110,24 @@ def test_treat_canonical():
     people = ["A", "B", "C"]
     g = SplitInstruction(people=people, treats=[Treat(payer="A")])
     p = SplitInstruction(people=people, treats=[Treat(payer="A", covers=["A", "B", "C"], items=[0, 1])])
-    assert score_split(p, g, 2)["exact"] == 1
+    assert score_split(p, g, [1, 1])["exact"] == 1
     p2 = SplitInstruction(people=people, treats=[Treat(payer="A", covers=["B"])])
-    assert score_split(p2, g, 2)["treats_ok"] == 0
+    assert score_split(p2, g, [1, 1])["treats_ok"] == 0
 
 
 def test_noncanonical_predictions_are_wrong():
     gold = SplitInstruction(people=["A"])
     out_of_range = SplitInstruction(people=["A"], assignments=[Assignment(item=5, people=["A"])])
     dup = SplitInstruction(people=["A"], assignments=[Assignment(item=0, people=["A"])] * 2)
-    assert score_split(out_of_range, gold, 2)["exact"] == 0
-    assert score_split(dup, gold, 2)["exact"] == 0
-    assert score_split(None, gold, 2)["parse_fail"] == 1
+    assert score_split(out_of_range, gold, [1, 1])["exact"] == 0
+    assert score_split(dup, gold, [1, 1])["exact"] == 0
+    assert score_split(None, gold, [1, 1])["parse_fail"] == 1
     assert parse_split({"people": ["A"], "assignments": [{"item": 0, "people": ["Z"]}]}) is None
 
 
 def test_canonical_merges_repeated_names():
     s = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A", "A", "B"])])
-    shares = dict(canonical_split(s, 1)["shares"][0])
+    shares = dict(canonical_split(s, [1])["shares"][0])
     assert shares == {"a": pytest.approx(2 / 3, abs=1e-9), "b": pytest.approx(1 / 3, abs=1e-9)}
 
 
@@ -184,3 +184,74 @@ def test_paired_gain_no_difference_is_not_significant():
 def test_paired_gain_needs_same_units():
     with pytest.raises(ValueError):
         bs.paired_gain_ci(np.zeros((3, 1)), np.zeros((4, 1)), bs.mean(0))
+
+
+# ---------------- parser: schema v0.2 units, empty defaults, conventions ----------------
+
+def test_units_resolve_against_quantity():
+    # "Phước 2 bia" on a line of 3 beers, nobody else named: the third beer goes to everyone
+    s = SplitInstruction(people=["Phước", "Nam", "Khôi"],
+                         assignments=[Assignment(item=0, people=["Phước"], units=[2])])
+    shares = dict(canonical_split(s, [3])["shares"][0])
+    assert shares == {"phước": pytest.approx(2 / 3 + 1 / 9), "nam": pytest.approx(1 / 9),
+                      "khôi": pytest.approx(1 / 9)}
+    # the same split written with weights over the whole line is an exact match
+    w = SplitInstruction(people=["Phước", "Nam", "Khôi"],
+                         assignments=[Assignment(item=0, people=["Phước", "Nam", "Khôi"], weights=[7, 1, 1])])
+    assert score_split(w, s, [3])["exact"] == 1
+
+
+def test_units_remainder_goes_to_default_people():
+    s = SplitInstruction(people=["A", "B", "C"], default_people=["B"],
+                         assignments=[Assignment(item=0, people=["A"], units=[1])])
+    assert dict(canonical_split(s, [4])["shares"][0]) == {"a": 0.25, "b": 0.75}
+
+
+def test_units_cover_whole_line_has_no_remainder():
+    s = SplitInstruction(people=["A", "B", "C"],
+                         assignments=[Assignment(item=0, people=["A", "B"], units=[2, 1])])
+    assert dict(canonical_split(s, [3])["shares"][0]) == {"a": pytest.approx(2 / 3), "b": pytest.approx(1 / 3)}
+
+
+def test_units_with_unknown_quantity_read_as_weights():
+    s = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A", "B"], units=[2, 1])])
+    w = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A", "B"], weights=[2, 1])])
+    assert score_split(s, w, [None])["exact"] == 1
+
+
+def test_units_above_quantity_and_empty_default_are_wrong():
+    from aitra.eval.metrics import NonCanonical
+    too_many = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A"], units=[4])])
+    with pytest.raises(NonCanonical):
+        canonical_split(too_many, [3])
+    empty = SplitInstruction(people=["A", "B"], default_people=[])
+    with pytest.raises(NonCanonical):
+        canonical_split(empty, [1])
+    gold = SplitInstruction(people=["A", "B"])
+    assert score_split(empty, gold, [1])["exact"] == 0
+    assert score_split(too_many, gold, [3])["exact"] == 0
+
+
+def test_anonymous_people_match_up_to_relabeling():
+    gold = SplitInstruction(people=["Người 1", "Người 2", "Người 3"],
+                            assignments=[Assignment(item=0, people=["Người 1"])],
+                            default_people=["Người 2", "Người 3"])
+    pred = SplitInstruction(people=["Nguoi 1", "Nguoi 2", "Nguoi 3"],
+                            assignments=[Assignment(item=0, people=["Nguoi 3"])],
+                            default_people=["Nguoi 1", "Nguoi 2"])
+    assert score_split(pred, gold, [1, 1])["exact"] == 1
+    named = SplitInstruction(people=["A", "B", "C"], assignments=[Assignment(item=0, people=["A"])],
+                             default_people=["B", "C"])
+    assert score_split(named, gold, [1, 1])["exact"] == 0  # named people are not anonymous
+
+
+def test_speaker_convention_is_literal():
+    gold = SplitInstruction(people=["Tôi", "Nam"])
+    assert score_split(SplitInstruction(people=["tôi", "Nam"]), gold, [1])["exact"] == 1
+    assert score_split(SplitInstruction(people=["tui", "Nam"]), gold, [1])["exact"] == 0
+
+
+def test_self_treat_is_dropped():
+    g = SplitInstruction(people=["A", "B"])
+    p = SplitInstruction(people=["A", "B"], treats=[Treat(payer="A", covers=["A"])])
+    assert score_split(p, g, [1])["exact"] == 1

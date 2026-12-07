@@ -18,3 +18,4 @@ tools\labeler\labeler.bat --images D:\AiTraData\relabeled\images --labels D:\AiT
 - Labels listed in a manifest under `results/test-set/` are read-only (ADR-0003).
 - Item numbers in the UI start at 1; JSON indices start at 0.
 - Arithmetic checks (qty × unit price, subtotal, total) are warnings, not errors: printed receipts can be wrong, and the label copies what is printed.
+- Split matrix: the small number next to a tick is a relative weight. Tick "theo SL" on a row to make the numbers absolute units out of the line's quantity (schema v0.2 `units`); the rest of the line goes to the default group. Units above the quantity and an empty default group are rejected.

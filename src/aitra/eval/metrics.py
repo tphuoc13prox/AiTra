@@ -7,8 +7,10 @@ arrays in ``aitra.eval.bootstrap`` (micro F1, rates, means).
 
 from __future__ import annotations
 
+import re
 from collections import Counter
-from typing import Any, Callable, Hashable
+from itertools import permutations
+from typing import Any, Callable, Hashable, Sequence
 
 from pydantic import ValidationError
 
@@ -118,59 +120,133 @@ def score_receipt(pred: Receipt | None, gold: Receipt) -> dict[str, float]:
 
 
 class NonCanonical(ValueError):
-    """The instruction cannot be resolved (index out of range, duplicate item)."""
+    """The instruction cannot be resolved (index out of range, duplicate item, units > quantity, ...)."""
 
 
-def canonical_split(s: SplitInstruction, n_items: int) -> dict[str, Any]:
-    """Resolve an instruction against ``n_items`` into a comparable form (ADR-0003 section 7)."""
-    people = frozenset(norm_person(p) for p in s.people)
-    default = [norm_person(p) for p in s.default_people] if s.default_people else sorted(people)
+SPEAKER = "tôi"  # output convention: the speaker ("tui", "mình", "tôi") is written "Tôi"
+_ANON = re.compile(r"^(?:người|nguoi)\s*(\d+)$")  # output convention: unnamed head counts "Người 1..N"
+UNITS_TOL = 1e-6
+MAX_ANON_PERMUTATIONS = 8  # anonymous people are matched up to relabeling when there are at most 8
 
-    by_item: dict[int, tuple[list[str], list[float] | None]] = {}
+
+def canon_person(name: str) -> str:
+    """P(name), with "Nguoi 3" / "người3" written as "người 3"."""
+    key = norm_person(name)
+    m = _ANON.match(key)
+    return f"người {int(m.group(1))}" if m else key
+
+
+def _is_anon(name: str) -> bool:
+    return _ANON.match(name) is not None
+
+
+def canonical_split(s: SplitInstruction, quantities: Sequence[float | None]) -> dict[str, Any]:
+    """Resolve an instruction against the receipt lines into a comparable form (ADR-0003 section 7).
+
+    ``quantities`` has one entry per receipt line: the printed quantity, or None when unknown
+    (Gate 3 test sentences list item names only). ``len(quantities)`` is the item count.
+    """
+    n_items = len(quantities)
+    people = frozenset(canon_person(p) for p in s.people)
+    if s.default_people is not None and not s.default_people:
+        raise NonCanonical("default_people is empty")
+    default = [canon_person(p) for p in s.default_people] if s.default_people else sorted(people)
+
+    by_item: dict[int, Any] = {}
     for a in s.assignments:
         if a.item >= n_items:
             raise NonCanonical(f"item index {a.item} >= {n_items}")
         if a.item in by_item:
             raise NonCanonical(f"two assignments for item {a.item}")
-        by_item[a.item] = ([norm_person(p) for p in a.people], a.weights)
+        by_item[a.item] = a
+
+    def add(frac: dict[str, float], names: list[str], weights: list[float], part: float) -> None:
+        total = float(sum(weights))
+        for name, w in zip(names, weights):
+            frac[name] = frac.get(name, 0.0) + part * w / total
 
     shares = []
     for i in range(n_items):
-        names, weights = by_item.get(i, (default, None))
-        w = weights if weights is not None else [1.0] * len(names)
-        total = float(sum(w))
         frac: dict[str, float] = {}
-        for name, wi in zip(names, w):
-            frac[name] = frac.get(name, 0.0) + wi / total
-        shares.append(frozenset((k, round(v, 9)) for k, v in frac.items()))
+        a = by_item.get(i)
+        if a is None:
+            add(frac, default, [1.0] * len(default), 1.0)
+        else:
+            names = [canon_person(p) for p in a.people]
+            if a.units is not None:
+                used = float(sum(a.units))
+                q = quantities[i]
+                if q is None:  # quantity unknown: the named units cover the line (read as weights)
+                    q = used
+                if used > q + UNITS_TOL:
+                    raise NonCanonical(f"item {i}: units {used:g} > quantity {q:g}")
+                add(frac, names, list(a.units), used / q)
+                if q - used > UNITS_TOL:
+                    add(frac, default, [1.0] * len(default), (q - used) / q)
+            else:
+                add(frac, names, a.weights or [1.0] * len(names), 1.0)
+        shares.append(frozenset((k, round(v, 9)) for k, v in frac.items() if round(v, 9) > 0))
 
-    treats = Counter()
+    treats: Counter = Counter()
     for t in s.treats:
-        payer = norm_person(t.payer)
-        covers = {norm_person(c) for c in t.covers} if t.covers is not None else set(people)
+        payer = canon_person(t.payer)
+        covers = {canon_person(c) for c in t.covers} if t.covers is not None else set(people)
         covers.discard(payer)
         items = frozenset(t.items) if t.items is not None else frozenset(range(n_items))
-        treats[(payer, frozenset(covers), items)] += 1
+        if any(i >= n_items for i in items):
+            raise NonCanonical("treat refers to an item out of range")
+        if covers and items:  # a treat that covers nobody else changes nothing
+            treats[(payer, frozenset(covers), items)] += 1
 
     return {"people": people, "shares": tuple(shares), "treats": treats}
 
 
-def score_split(pred: SplitInstruction | None, gold: SplitInstruction, n_items: int) -> dict[str, float]:
-    """Per-sentence scores: exact match plus diagnostics."""
-    g = canonical_split(gold, n_items)
+def _rename(c: dict[str, Any], m: dict[str, str]) -> dict[str, Any]:
+    r = lambda n: m.get(n, n)  # noqa: E731
+    return {
+        "people": frozenset(map(r, c["people"])),
+        "shares": tuple(frozenset((r(k), v) for k, v in sh) for sh in c["shares"]),
+        "treats": Counter({(r(p), frozenset(map(r, cov)), it): k for (p, cov, it), k in c["treats"].items()}),
+    }
+
+
+def _compare(p: dict[str, Any], g: dict[str, Any]) -> dict[str, float]:
+    return {
+        "people_ok": float(p["people"] == g["people"]),
+        "treats_ok": float(p["treats"] == g["treats"]),
+        "items_ok": float(sum(a == b for a, b in zip(p["shares"], g["shares"]))),
+        "exact": float(p["people"] == g["people"] and p["treats"] == g["treats"] and p["shares"] == g["shares"]),
+    }
+
+
+def score_split(pred: SplitInstruction | None, gold: SplitInstruction,
+                quantities: Sequence[float | None]) -> dict[str, float]:
+    """Per-sentence scores: exact match plus diagnostics.
+
+    Anonymous people ("Người 1..N") are interchangeable: the prediction's anonymous labels are
+    matched to the gold ones under the relabeling that scores best (exact first, then items).
+    """
+    g = canonical_split(gold, quantities)
     out = {"parse_fail": 1.0, "exact": 0.0, "people_ok": 0.0, "treats_ok": 0.0,
-           "items_ok": 0.0, "items_n": float(n_items)}
+           "items_ok": 0.0, "items_n": float(len(quantities))}
     if pred is None:
         return out
     out["parse_fail"] = 0.0
     try:
-        p = canonical_split(pred, n_items)
+        p = canonical_split(pred, quantities)
     except NonCanonical:
         return out
-    out["people_ok"] = float(p["people"] == g["people"])
-    out["treats_ok"] = float(p["treats"] == g["treats"])
-    out["items_ok"] = float(sum(a == b for a, b in zip(p["shares"], g["shares"])))
-    out["exact"] = float(out["people_ok"] and out["treats_ok"] and p["shares"] == g["shares"])
+    best = _compare(p, g)
+    pa = sorted(n for n in p["people"] if _is_anon(n))
+    ga = sorted(n for n in g["people"] if _is_anon(n))
+    if not best["exact"] and pa and len(pa) == len(ga) and len(pa) <= MAX_ANON_PERMUTATIONS:
+        for perm in permutations(ga):
+            cand = _compare(_rename(p, dict(zip(pa, perm))), g)
+            if (cand["exact"], cand["items_ok"]) > (best["exact"], best["items_ok"]):
+                best = cand
+                if best["exact"]:
+                    break
+    out.update(best)
     return out
 
 

@@ -16,7 +16,9 @@ Examples (run from the worktree root with PYTHONPATH=src):
 
 Gold formats
   reader : folder of aitra-label/1 files, or JSONL lines {"id", "receipt"}
-  parser : folder of aitra-label/1 files, or JSONL lines {"id", "split", "items" | "n_items"}
+  parser : folder of aitra-label/1 files (quantities from the receipt), JSONL lines
+           {"id", "split", "quantities" | "items" | "n_items"}, or the Gate 3 TSV
+           (id, items, sentence, label; ADR-0003 amendment 2026-12-07, quantities unknown)
   e2e    : folder or JSONL of {"id", "amounts": {person: vnd}} or SplitResult-like {"shares": [...]}
 Prediction formats: folder of <id>.json or JSONL lines {"id", ...}; a missing or invalid
 prediction counts as a failure. e2e predictions may carry "latency_s".
@@ -39,6 +41,8 @@ from aitra.eval.looklog import LOOK_LOG, is_real_path, log_look, previous_runs
 from aitra.eval.manifest import load_manifest, paths_in, verify_manifest
 from aitra.eval.metrics import (
     ITEM_KEYS,
+    NonCanonical,
+    canonical_split,
     parse_amounts,
     parse_receipt,
     parse_split,
@@ -102,7 +106,12 @@ def _metric_defs(component: str) -> tuple[str, list[MetricDef]]:
 
 
 def load_gold(component: str, path: Path, ids: list[str] | None) -> dict[str, Any]:
-    """id -> gold object: Receipt (reader), (SplitInstruction, n_items) (parser), amounts (e2e)."""
+    """id -> gold object: Receipt (reader), (SplitInstruction, quantities) (parser), amounts (e2e)."""
+    if component == "parser" and Path(path).suffix.lower() == ".tsv":
+        out = load_sentences_tsv(path)
+        if ids is not None:
+            out = {i: out[i] for i in ids}
+        return _check_parser_gold(out)
     raw = read_records(path)
     if ids is not None:
         missing = [i for i in ids if i not in raw]
@@ -122,7 +131,7 @@ def load_gold(component: str, path: Path, ids: list[str] | None) -> dict[str, An
             else:
                 if lab.receipt is None or lab.split is None:
                     raise SystemExit(f"gold {i}: label has no receipt or split")
-                out[i] = (lab.split, len(lab.receipt.items))
+                out[i] = (lab.split, [it.quantity for it in lab.receipt.items])
         elif component == "reader":
             r = parse_receipt(rec)
             if r is None:
@@ -130,10 +139,10 @@ def load_gold(component: str, path: Path, ids: list[str] | None) -> dict[str, An
             out[i] = r
         elif component == "parser":
             s = parse_split(rec)
-            n = rec.get("n_items", len(rec.get("items") or []))
-            if s is None or not n:
-                raise SystemExit(f"gold {i}: needs a valid split and items/n_items")
-            out[i] = (s, int(n))
+            q = rec.get("quantities") or [None] * int(rec.get("n_items", len(rec.get("items") or [])))
+            if s is None or not q:
+                raise SystemExit(f"gold {i}: needs a valid split and quantities/items/n_items")
+            out[i] = (s, q)
         else:
             a = parse_amounts(rec)
             if a is None:
@@ -141,7 +150,28 @@ def load_gold(component: str, path: Path, ids: list[str] | None) -> dict[str, An
             out[i] = a
     if not out:
         raise SystemExit(f"no gold units found in {path}")
-    return out
+    return _check_parser_gold(out) if component == "parser" else out
+
+
+def load_sentences_tsv(path: Path) -> dict[str, Any]:
+    """Gate 3 sentences: S3's TSV loader and label format (one parser of that format, not two)."""
+    try:
+        from aitra.data.splits.labeled_tsv import load_labeled_tsv
+    except ImportError as e:  # S3's branch not merged yet
+        raise SystemExit("reading the Gate 3 TSV needs aitra.data.splits.labeled_tsv (S3)") from e
+    return {r.id: (r.label, [None] * len(r.items)) for r in load_labeled_tsv(path)}
+
+
+def _check_parser_gold(gold: dict[str, Any]) -> dict[str, Any]:
+    """Every gold instruction must resolve; a gold label that does not is a labeling error."""
+    for i, (split, q) in gold.items():
+        try:
+            canonical_split(split, q)
+        except NonCanonical as e:
+            raise SystemExit(f"gold {i}: {e}") from e
+    if not gold:
+        raise SystemExit("no gold units found")
+    return gold
 
 
 # --------------------------------------------------------------------------------------------
@@ -159,8 +189,8 @@ def score_system(component: str, gold: dict[str, Any], pred_path: Path) -> dict[
         if component == "reader":
             row = score_receipt(parse_receipt(rec), g)
         elif component == "parser":
-            split, n = g
-            row = score_split(parse_split(rec), split, n)
+            split, q = g
+            row = score_split(parse_split(rec), split, q)
         else:
             row = score_bill(parse_amounts(rec), g)
             extras.extend(row.pop("_errors"))

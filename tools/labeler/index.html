@@ -71,7 +71,7 @@
   <h2>Câu chia tiền và cách chia (SplitInstruction)</h2>
   <textarea id="sentence" rows="2" style="width:100%" placeholder="VD: Phước với Khôi chia đôi lẩu, bia của Nam, Khôi bao trà đá"></textarea>
   <label class="f">Người (cách nhau bằng dấu phẩy)<input id="people" placeholder="Phước, Khôi, Nam"></label>
-  <div class="hint">Tick người dùng món. Món không tick ai thì chia cho nhóm "mặc định" bên dưới. Ô số nhỏ = tỉ lệ (VD 2 lon vs 1 lon).</div>
+  <div class="hint">Tick người dùng món. Món không tick ai thì chia cho nhóm "mặc định" bên dưới. Ô số nhỏ = tỉ lệ (VD 2 lon vs 1 lon). Tick cột "theo SL" khi số là số lượng tuyệt đối trên dòng đó (VD Phước 2 trên 3 bia): phần còn lại chia cho nhóm mặc định.</div>
   <table id="matrix"></table>
   <div style="margin-top:6px">Món không tick thì chia cho: <span id="defaults"></span></div>
   <div style="margin-top:8px"><b>Bao (treat)</b> <button onclick="addTreat()">+ Thêm</button>
@@ -99,7 +99,7 @@ let rot = 0, scale = 1;
 const $ = id => document.getElementById(id);
 
 function blank() {
-  return { items: [{name:"", quantity:"1", unit_price:"", amount:""}], people: [], matrix: {}, defaults: null, treats: [] };
+  return { items: [{name:"", quantity:"1", unit_price:"", amount:""}], people: [], matrix: {}, units: new Set(), defaults: null, treats: [] };
 }
 function money(s) {
   s = String(s ?? "").trim().toLowerCase();
@@ -160,7 +160,8 @@ function fromRecord(rec) {
     S.people = sp.people.slice();
     for (const a of sp.assignments) {
       S.matrix[a.item] = {};
-      a.people.forEach((p, j) => S.matrix[a.item][p] = a.weights ? a.weights[j] : 1);
+      a.people.forEach((p, j) => S.matrix[a.item][p] = a.units ? a.units[j] : a.weights ? a.weights[j] : 1);
+      if (a.units) S.units.add(a.item);
     }
     S.defaults = sp.default_people ? new Set(sp.default_people) : null;
     S.treats = sp.treats.map(t => ({payer: t.payer, covers: t.covers ? t.covers.slice() : [], items: t.items ? t.items.map(i => i + 1).join(",") : "tất cả"}));
@@ -190,7 +191,8 @@ function addItem() {
 function delItem(i) {
   S.items.splice(i, 1);
   const m = {}; for (const [k, v] of Object.entries(S.matrix)) { const j = +k; if (j < i) m[j] = v; else if (j > i) m[j - 1] = v; }
-  S.matrix = m; dirty = true; renderItems(); renderSplit(); renderSum();
+  S.matrix = m; S.units = new Set([...S.units].filter(j => j !== i).map(j => j > i ? j - 1 : j));
+  dirty = true; renderItems(); renderSplit(); renderSum();
 }
 
 function renderSum() {
@@ -207,22 +209,23 @@ function renderSum() {
 function renderSplit() {
   if (CFG.receipt_only) return;
   const P = S.people;
-  let h = `<tr><th>#</th><th>Món</th>${P.map(p => `<th>${esc(p)}</th>`).join("")}<th>Tất cả</th></tr>`;
+  let h = `<tr><th>#</th><th>Món</th>${P.map(p => `<th>${esc(p)}</th>`).join("")}<th>Tất cả</th><th>theo SL</th></tr>`;
   S.items.forEach((it, i) => {
     const row = S.matrix[i] || {};
     const any = Object.keys(row).length > 0;
     h += `<tr><td>${i + 1}</td><td class="nm" title="${esc(it.name)}">${esc(it.name) || "<i>(chưa có tên)</i>"}${any ? "" : ' <span class="def">→ mặc định</span>'}</td>` +
       P.map(p => { const on = p in row; return `<td><input type="checkbox" data-i="${i}" data-p="${esc(p)}" ${on ? "checked" : ""}>` +
         (on ? `<input class="w" data-wi="${i}" data-p="${esc(p)}" value="${row[p]}">` : "") + `</td>`; }).join("") +
-      `<td><button data-all="${i}">✓</button></td></tr>`;
+      `<td><button data-all="${i}">✓</button></td><td><input type="checkbox" data-u="${i}" ${S.units.has(i) ? "checked" : ""} ${any ? "" : "disabled"}></td></tr>`;
   });
   $("matrix").innerHTML = P.length ? h : `<tr><td class="hint">Nhập tên người trước.</td></tr>`;
-  document.querySelectorAll("#matrix input[type=checkbox]").forEach(e => e.onchange = () => {
+  document.querySelectorAll("#matrix input[type=checkbox][data-p]").forEach(e => e.onchange = () => {
     const i = +e.dataset.i, p = e.dataset.p; S.matrix[i] = S.matrix[i] || {};
     if (e.checked) S.matrix[i][p] = 1; else delete S.matrix[i][p];
     if (!Object.keys(S.matrix[i]).length) delete S.matrix[i];
     dirty = true; renderSplit();
   });
+  document.querySelectorAll("#matrix input[data-u]").forEach(e => e.onchange = () => { if (e.checked) S.units.add(+e.dataset.u); else S.units.delete(+e.dataset.u); dirty = true; });
   document.querySelectorAll("#matrix input.w").forEach(e => e.oninput = () => { S.matrix[+e.dataset.wi][e.dataset.p] = parseFloat(e.value.replace(",", ".")); dirty = true; });
   document.querySelectorAll("#matrix button[data-all]").forEach(b => b.onclick = () => {
     const i = +b.dataset.all; const row = S.matrix[i] || {};
@@ -278,6 +281,7 @@ function toRecord() {
   if (!CFG.receipt_only && S.people.length) {
     const assignments = Object.keys(S.matrix).map(Number).sort((a, b) => a - b).filter(i => i < items.length).map(i => {
       const ps = S.people.filter(p => p in S.matrix[i]); const ws = ps.map(p => S.matrix[i][p]);
+      if (S.units.has(i)) return {item: i, people: ps, weights: null, units: ws};
       return {item: i, people: ps, weights: ws.every(w => w === ws[0]) ? null : ws};
     });
     const treats = S.treats.map(t => {

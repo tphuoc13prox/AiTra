@@ -153,6 +153,11 @@ def check_record(raw: dict, receipt_only: bool) -> tuple[LabelRecord | None, lis
         for a in s.assignments:
             if a.item >= n:
                 errors.append(f"split: assignment refers to item #{a.item + 1}, receipt has {n} items")
+            elif a.units is not None and sum(a.units) > r.items[a.item].quantity + 1e-6:
+                errors.append(f"split: item #{a.item + 1}: units add up to {sum(a.units):g}, "
+                              f"more than the quantity {r.items[a.item].quantity:g}")
+        if s.default_people is not None and not s.default_people:
+            errors.append("split: 'shared by default' must include at least one person")
         if len({a.item for a in s.assignments}) != len(s.assignments):
             errors.append("split: an item is assigned twice")
         for t in s.treats:

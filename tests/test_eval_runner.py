@@ -165,3 +165,26 @@ def test_runner_parser_and_e2e(tmp_path):
     m = res["systems"]["pipe"]
     assert m["bills_all_within_1000"]["value"] == 0.2  # i = 0, 1
     assert m["latency_median_s"]["value"] == pytest.approx(6.5)
+
+
+def test_runner_parser_tsv_and_sentence_batch(tmp_path, capsys):
+    pytest.importorskip("aitra.data.splits.labeled_tsv")  # S3's loader; present once branches merge
+    import hash_test_set
+    real = tmp_path / "real"
+    (real / "sentences").mkdir(parents=True)
+    tsv = real / "sentences" / "test_sentences.tsv"
+    rows = [["id", "items", "sentence", "label"],
+            ["t1", "Lẩu | Bia", "A lẩu, bia chia đều", "1=A; nguoi=A,B"],
+            ["t2", "Lẩu | Bia", "B bao", "bao=B; nguoi=A,B"]]
+    tsv.write_text("".join("\t".join(r) + "\n" for r in rows), encoding="utf-8")
+    man = tmp_path / "manifest-S.json"
+    assert hash_test_set.main(["--root", str(real), "--batch", "S", "--subdirs", "sentences", "--out", str(man)]) == 0
+    assert json.loads(man.read_text(encoding="utf-8"))["counts"]["sentence_rows"] == 2
+    pred = real / "predictions" / "gate3" / "m"
+    pred.mkdir(parents=True)
+    (pred / "t1.json").write_text(json.dumps({"people": ["A", "B"], "assignments": [{"item": 0, "people": ["A"]}]}),
+                                  encoding="utf-8")
+    res = main(["parser", "--name", "g3", "--gold", str(tsv), "--system", f"m={pred}", "--gate", "gate3",
+                "--who", "S3+S5", "--manifest", str(man), "--out", str(tmp_path / "g3.json"), "--B", "500"],
+               look_log=tmp_path / "l.csv", real_dir=real)
+    assert res["n_units"] == 2 and res["systems"]["m"]["exact_match"]["value"] == 0.5

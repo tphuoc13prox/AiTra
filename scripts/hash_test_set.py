@@ -4,6 +4,7 @@ Run from the worktree root:
 
     PYTHONPATH=src python scripts/hash_test_set.py --batch A
     PYTHONPATH=src python scripts/hash_test_set.py --batch B --exclude-manifest results/test-set/manifest-A.json
+    PYTHONPATH=src python scripts/hash_test_set.py --batch S --subdirs sentences   # Gate 3 sentences
     PYTHONPATH=src python scripts/hash_test_set.py --verify results/test-set/manifest-A.json
 
 Prints counts only. File contents are hashed, never shown.
@@ -21,6 +22,7 @@ from aitra.paths import REAL_DIR, RESULTS_DIR
 
 MANIFEST_DIR = RESULTS_DIR / "test-set"
 SMALL_SET = 30
+SMALL_SENTENCES = 100
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  {'list_sha256':>22}: {manifest['list_sha256']}")
     if "labels" in args.subdirs and c["scored"] < SMALL_SET:
         print(f"WARNING: only {c['scored']} scored receipts (< {SMALL_SET}): flag the small-test-set risk")
+    if "sentences" in args.subdirs and c["sentence_rows"] < SMALL_SENTENCES:
+        print(f"WARNING: only {c['sentence_rows']} test sentences (< {SMALL_SENTENCES}): tell the coordinator")
     if c["images_without_label"] or c["labels_without_image"] or c["unreadable_labels"]:
         print("WARNING: some images/labels are unpaired or unreadable; fix before committing the manifest")
     return 0

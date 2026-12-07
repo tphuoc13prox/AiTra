@@ -56,6 +56,12 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
             continue
         (excluded if rec.get("exclude") else ids).append(stem)
 
+    sentence_rows = 0  # Gate 3 TSV: data rows (header and blank lines not counted); content not read
+    for e in files:
+        if e["path"].startswith("sentences/") and e["path"].lower().endswith(".tsv"):
+            lines = (root / e["path"]).read_text(encoding="utf-8-sig").splitlines()
+            sentence_rows += max(0, sum(1 for line in lines if line.strip()) - 1)
+
     return {
         "manifest_format": MANIFEST_FORMAT,
         "batch": batch,
@@ -71,6 +77,7 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
             "images_without_label": len(image_stems - set(label_paths)),
             "labels_without_image": len(set(label_paths) - image_stems),
             "unreadable_labels": len(unreadable),
+            "sentence_rows": sentence_rows,
         },
         "ids": ids,
         "excluded": excluded,
