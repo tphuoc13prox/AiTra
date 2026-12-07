@@ -143,6 +143,31 @@ class _Pen:
         return lines
 
 
+def row_extents(row: _Row, pen: _Pen) -> list[tuple[float, float]]:
+    """Horizontal [start, end] of each text segment in a row, sorted by start."""
+    out = []
+    for s in row.segs:
+        w = pen.length(s.text, s.bold, row.scale)
+        start = {"l": s.x, "r": s.x - w, "m": s.x - w / 2}[s.anchor]
+        out.append((start, start + w))
+    return sorted(out)
+
+
+def row_overlaps(row: _Row, pen: _Pen) -> bool:
+    """True if two segments are closer than one space, or a segment leaves the printable width."""
+    ext = row_extents(row, pen)
+    min_gap = pen.length(" ")
+    if ext and (ext[0][0] < pen.margin - 0.5 or ext[-1][1] > pen.right + 0.5):
+        return True
+    return any(b[0] - a[1] < min_gap for a, b in zip(ext, ext[1:]))
+
+
+def layout_rows(r: Receipt, L: Layout) -> tuple[list[_Row], dict, _Pen]:
+    pen = _Pen(L)
+    rows, info = _layout_rows(r, L, pen)
+    return rows, info, pen
+
+
 def _layout_rows(r: Receipt, L: Layout, pen: _Pen) -> tuple[list[_Row], dict]:
     rows: list[_Row] = []
     info: dict = {}
@@ -178,10 +203,11 @@ def _layout_rows(r: Receipt, L: Layout, pen: _Pen) -> tuple[list[_Row], dict]:
 
     # Items
     show_unit = any(it.unit_price is not None for it in r.items)
-    amount_w = max([pen.length(money(it.amount)) for it in r.items] + [pen.length(lab["amount"])])
-    qty_w = max([pen.length(format_qty(it.quantity, L.num_format)) for it in r.items] + [pen.length(lab["qty"])])
+    hdr = lambda key: pen.length(lab[key], bold=True) if L.show_header_row else 0  # noqa: E731  header is bold
+    amount_w = max([pen.length(money(it.amount)) for it in r.items] + [hdr("amount")])
+    qty_w = max([pen.length(format_qty(it.quantity, L.num_format)) for it in r.items] + [hdr("qty")])
     unit_w = max([pen.length(money(it.unit_price)) for it in r.items if it.unit_price is not None]
-                 + [pen.length(lab["unit_price"])]) if show_unit else 0
+                 + [hdr("unit_price")]) if show_unit else 0
     amount_x = pen.right
     unit_x = amount_x - amount_w - gap
     qty_x = (unit_x - unit_w - gap) if show_unit else unit_x
@@ -199,8 +225,12 @@ def _layout_rows(r: Receipt, L: Layout, pen: _Pen) -> tuple[list[_Row], dict]:
             segs.append(_Seg(lab["amount"], amount_x, "r", True))
         else:
             segs = [_Seg(lab["item"], pen.margin, "l", True), _Seg(lab["amount"], amount_x, "r", True)]
-        rows.append(_Row(segs))
-        rule()
+        header = _Row(segs)
+        if row_overlaps(header, pen):  # does not fit the paper: print no header row
+            info["header_dropped"] = True
+        else:
+            rows.append(header)
+            rule()
 
     indent = pen.margin + pen.length("    ")
     for it in r.items:

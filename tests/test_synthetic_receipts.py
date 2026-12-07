@@ -93,6 +93,22 @@ def test_render_is_reproducible():
     assert hashlib.sha256(img1.tobytes()).digest() == hashlib.sha256(img2.tobytes()).digest()
 
 
+@needs_fonts
+def test_rendered_rows_do_not_overlap():
+    from aitra.data.receipts.render import layout_rows, row_extents, row_overlaps
+
+    cat, labels = toy_catalog(), load_field_labels()
+    headers = 0
+    for i in range(300):
+        r, layout = sample_receipt(random.Random(f"ov-{i}"), cat, labels, FONTS)
+        rows, info, pen = layout_rows(r, layout)
+        for row in rows:
+            assert not row_overlaps(row, pen), (i, layout.font, layout.paper_mm, [s.text for s in row.segs],
+                                                row_extents(row, pen))
+        headers += layout.show_header_row and not info.get("header_dropped")
+    assert headers > 50  # the header row is still printed most of the time
+
+
 @needs_menu
 def test_real_catalog_loads():
     cat = load_catalog()
