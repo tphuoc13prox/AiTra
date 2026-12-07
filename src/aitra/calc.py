@@ -6,8 +6,9 @@ All arithmetic is exact (integers and ``fractions.Fraction``). Floats appear onl
 How a bill is split
 -------------------
 1. **Item shares.** Each receipt line is shared by the people in its ``Assignment`` (equal
-   split, or by ``weights``). Lines without an assignment are shared equally by
-   ``default_people`` (``None`` = everyone in ``people``).
+   split, by relative ``weights``, or by absolute ``units`` out of the line's ``quantity``).
+   Lines without an assignment, and the units of a line nobody claimed, are shared equally
+   by ``default_people`` (``None`` = everyone in ``people``).
 2. **Treats** ("X bao") move covered shares to the payer, in the order listed: the whole
    share (``items=None``) or only the listed lines. ``covers=None`` means everyone but the payer.
 3. **Adjustments.** Each person pays ``receipt.total * (their item share / sum of item
@@ -59,23 +60,45 @@ def item_matrix(receipt: Receipt, instruction: SplitInstruction) -> dict[str, li
     n = len(receipt.items)
     matrix = {p: [Fraction(0)] * n for p in people}
 
-    assigned: dict[int, list[tuple[str, Fraction]]] = {}
+    default = people if instruction.default_people is None else _dedupe(instruction.default_people)
+
+    def share_equally(i: int, amount: Fraction) -> None:
+        if not default:
+            raise SplitError(f"nobody pays for item {i} ({receipt.items[i].name!r}): default_people is empty")
+        for p in default:
+            matrix[p][i] += amount / len(default)
+
+    seen: set[int] = set()
     for a in instruction.assignments:
         if a.item >= n:
             raise SplitError(f"assignment refers to item {a.item}, but the receipt has {n} items")
-        if a.item in assigned:
+        if a.item in seen:
             raise SplitError(f"item {a.item} is assigned more than once")
-        weights = [_weight(w) for w in a.weights] if a.weights is not None else [Fraction(1)] * len(a.people)
-        assigned[a.item] = list(zip(a.people, weights))
+        seen.add(a.item)
+        item = receipt.items[a.item]
+        if a.units is not None:
+            # Absolute counts out of the line's quantity; the rest goes to default_people.
+            quantity = _weight(item.quantity)
+            units = [_weight(u) for u in a.units]
+            if sum(units) > quantity:
+                raise SplitError(
+                    f"item {a.item} ({item.name!r}): units add up to {float(sum(units)):g}, "
+                    f"more than the quantity {item.quantity:g}"
+                )
+            for person, u in zip(a.people, units):
+                matrix[person][a.item] += item.amount * u / quantity
+            rest = quantity - sum(units)
+            if rest:
+                share_equally(a.item, item.amount * rest / quantity)
+        else:
+            weights = [_weight(w) for w in a.weights] if a.weights is not None else [Fraction(1)] * len(a.people)
+            total_weight = sum(weights)
+            for person, w in zip(a.people, weights):
+                matrix[person][a.item] += item.amount * w / total_weight
 
-    default = people if instruction.default_people is None else _dedupe(instruction.default_people)
     for i, item in enumerate(receipt.items):
-        sharers = assigned.get(i) or [(p, Fraction(1)) for p in default]
-        if not sharers:
-            raise SplitError(f"nobody pays for item {i} ({item.name!r}): default_people is empty")
-        total_weight = sum(w for _, w in sharers)
-        for person, w in sharers:
-            matrix[person][i] += item.amount * w / total_weight
+        if i not in seen:
+            share_equally(i, Fraction(item.amount))
 
     for t in instruction.treats:
         if t.items is not None:

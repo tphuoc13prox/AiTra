@@ -186,6 +186,49 @@ def test_decimal_weights():
     assert exact_shares(receipt, instr) == {P: 20_000, K: 60_000}
 
 
+def test_units_rest_goes_to_default_people():
+    # "Phước 2 bia" on a line of 3 beers; the third beer is shared by everyone.
+    receipt = Receipt(items=[LineItem(name="Bia Tiger", quantity=3, unit_price=25_000, amount=75_000)], total=75_000)
+    instr = SplitInstruction(people=[P, K, N], assignments=[Assignment(item=0, people=[P], units=[2])])
+    exact = exact_shares(receipt, instr)
+    assert exact == {P: Fraction(175_000, 3), K: Fraction(25_000, 3), N: Fraction(25_000, 3)}
+    restricted = instr.model_copy(update={"default_people": [N]})
+    assert exact_shares(receipt, restricted) == {P: 50_000, K: 0, N: 25_000}
+
+
+def test_units_cover_whole_line():
+    receipt = Receipt(items=[LineItem(name="Bia Sài Gòn", quantity=4, amount=80_000)], total=80_000)
+    instr = SplitInstruction(
+        people=[P, K, N], assignments=[Assignment(item=0, people=[P, K], units=[3, 1])], default_people=[]
+    )
+    assert exact_shares(receipt, instr) == {P: 60_000, K: 20_000, N: 0}
+
+
+def test_units_fractional_quantity_is_exact():
+    # Weighed fish: 0.3 kg line, Phước eats 0.1 kg, the rest is shared by Khôi and Nam.
+    receipt = Receipt(items=[LineItem(name="Cá lăng", quantity=0.3, unit_price=450_000, amount=135_000)], total=135_000)
+    instr = SplitInstruction(
+        people=[P, K, N], assignments=[Assignment(item=0, people=[P], units=[0.1])], default_people=[K, N]
+    )
+    assert exact_shares(receipt, instr) == {P: 45_000, K: 45_000, N: 45_000}
+
+
+def test_units_more_than_quantity_raise():
+    receipt = Receipt(items=[LineItem(name="Bia Tiger", quantity=3, amount=75_000)], total=75_000)
+    instr = SplitInstruction(people=[P, K], assignments=[Assignment(item=0, people=[P, K], units=[2, 2])])
+    with pytest.raises(SplitError, match="more than the quantity"):
+        split(receipt, instr)
+
+
+def test_units_rest_with_empty_default_raises():
+    receipt = Receipt(items=[LineItem(name="Bia Tiger", quantity=3, amount=75_000)], total=75_000)
+    instr = SplitInstruction(
+        people=[P, K], assignments=[Assignment(item=0, people=[P], units=[2])], default_people=[]
+    )
+    with pytest.raises(SplitError, match="nobody pays"):
+        split(receipt, instr)
+
+
 def test_printed_total_is_conserved_when_restaurant_rounds():
     receipt = Receipt(
         items=[LineItem(name="Gà nướng", amount=196_300)],
@@ -252,6 +295,7 @@ NAMES = ["Phước", "Khôi", "Nam", "Linh", "Huy", "Trang", "Minh", "Thảo"]
 def bills(draw, with_treats=True):
     n = draw(st.integers(1, 8))
     item_amounts = draw(st.lists(st.integers(0, 4_000).map(lambda k: k * 500), min_size=n, max_size=n))
+    quantities = draw(st.lists(st.integers(1, 6), min_size=n, max_size=n))
     assume(sum(item_amounts) > 0)
     s = sum(item_amounts)
     discount = draw(st.integers(0, s))
@@ -261,7 +305,7 @@ def bills(draw, with_treats=True):
     computed = s - discount + fee + (0 if vat_included else vat)
     total = draw(st.one_of(st.just(computed), st.integers(max(0, computed - 2_000), computed + 2_000)))
     receipt = Receipt(
-        items=[LineItem(name=f"Món {i}", amount=a) for i, a in enumerate(item_amounts)],
+        items=[LineItem(name=f"Món {i}", quantity=q, amount=a) for i, (a, q) in enumerate(zip(item_amounts, quantities))],
         discount=discount,
         service_fee=fee,
         vat=vat,
@@ -274,10 +318,14 @@ def bills(draw, with_treats=True):
     assignments = []
     for i in draw(st.lists(st.integers(0, n - 1), unique=True, max_size=n)):
         ppl = draw(who)
-        weights = draw(
-            st.none() | st.lists(st.sampled_from([0.5, 1, 1.5, 2, 3]), min_size=len(ppl), max_size=len(ppl))
-        )
-        assignments.append(Assignment(item=i, people=ppl, weights=weights))
+        kind = draw(st.sampled_from(["equal", "weights", "units"]))
+        weights = units = None
+        if kind == "weights":
+            weights = draw(st.lists(st.sampled_from([0.5, 1, 1.5, 2, 3]), min_size=len(ppl), max_size=len(ppl)))
+        elif kind == "units" and len(ppl) <= quantities[i]:
+            units = draw(st.lists(st.integers(1, quantities[i]), min_size=len(ppl), max_size=len(ppl)))
+            units = units if sum(units) <= quantities[i] else [1] * len(ppl)
+        assignments.append(Assignment(item=i, people=ppl, weights=weights, units=units))
     default = draw(st.none() | who)
     treats = []
     if with_treats:
@@ -330,12 +378,14 @@ def test_invariant_to_person_order(bill, data):
     perm = lambda xs: data.draw(st.permutations(xs))  # noqa: E731
     shuffled_assignments = []
     for a in perm(instr.assignments):
-        pairs = perm(list(zip(a.people, a.weights or [1.0] * len(a.people))))
+        ones = [1.0] * len(a.people)
+        triples = perm(list(zip(a.people, a.weights or ones, a.units or ones)))
         shuffled_assignments.append(
             Assignment(
                 item=a.item,
-                people=[p for p, _ in pairs],
-                weights=None if a.weights is None else [w for _, w in pairs],
+                people=[p for p, _, _ in triples],
+                weights=None if a.weights is None else [w for _, w, _ in triples],
+                units=None if a.units is None else [u for _, _, u in triples],
             )
         )
     shuffled = SplitInstruction(
