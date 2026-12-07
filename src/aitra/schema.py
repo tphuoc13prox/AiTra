@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field, model_validator
 
-SCHEMA_VERSION = "0.1"
+SCHEMA_VERSION = "0.2"
 
 
 class LineItem(BaseModel):
@@ -43,21 +43,36 @@ class Receipt(BaseModel):
 
 
 class Assignment(BaseModel):
-    """Who shares one receipt line. Equal split unless weights are given."""
+    """Who shares one receipt line.
+
+    - neither ``weights`` nor ``units``: the people split the line equally;
+    - ``weights``: the people split the whole line by relative shares ("Phước 2 bia, Nam 1");
+    - ``units``: absolute counts out of the line's ``quantity`` ("Phước 2 bia" on a line of 3).
+      The remaining ``quantity - sum(units)`` goes to ``SplitInstruction.default_people``
+      (None = everyone). ``sum(units)`` must not exceed the line's quantity (checked by the
+      calculator, which knows the receipt).
+    """
 
     item: int = Field(ge=0, description="0-based index into Receipt.items.")
     people: list[str] = Field(min_length=1)
     weights: list[float] | None = Field(
-        None, description="Relative shares, same length as people (e.g. 2 beers vs 1 beer)."
+        None, description="Relative shares of the whole line, same length as people (e.g. 2 beers vs 1 beer)."
+    )
+    units: list[float] | None = Field(
+        None, description="Absolute counts out of the line's quantity, same length as people; rest goes to default_people."
     )
 
     @model_validator(mode="after")
-    def _weights_match_people(self) -> "Assignment":
-        if self.weights is not None:
-            if len(self.weights) != len(self.people):
-                raise ValueError("weights must have the same length as people")
-            if any(w <= 0 for w in self.weights):
-                raise ValueError("weights must be positive")
+    def _shares_match_people(self) -> "Assignment":
+        if self.weights is not None and self.units is not None:
+            raise ValueError("give weights or units, not both")
+        for name in ("weights", "units"):
+            values = getattr(self, name)
+            if values is not None:
+                if len(values) != len(self.people):
+                    raise ValueError(f"{name} must have the same length as people")
+                if any(v <= 0 for v in values):
+                    raise ValueError(f"{name} must be positive")
         return self
 
 

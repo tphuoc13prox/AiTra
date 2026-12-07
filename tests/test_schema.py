@@ -27,6 +27,17 @@ def test_weights_must_match_people():
         Assignment(item=0, people=["Phước", "Khôi"], weights=[2])
 
 
+def test_units_and_weights():
+    a = Assignment(item=0, people=["Phước"], units=[2])
+    assert a.units == [2] and a.weights is None
+    with pytest.raises(ValidationError):
+        Assignment(item=0, people=["Phước"], units=[2], weights=[1])
+    with pytest.raises(ValidationError):
+        Assignment(item=0, people=["Phước", "Khôi"], units=[2])
+    with pytest.raises(ValidationError):
+        Assignment(item=0, people=["Phước"], units=[0])
+
+
 def test_treat_and_default_people():
     s = SplitInstruction(
         people=["Phước", "Khôi", "Nam"],
