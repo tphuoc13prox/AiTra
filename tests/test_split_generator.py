@@ -19,6 +19,7 @@ deu\t{NGUOI} chia đều
 rieng\t{A} {MON_A}, {B} {MON_B}, còn lại chia đều
 con_lai\t{A} {MON_A}, còn lại {B} với {C} chia
 sl\t{A} {SL_A} {MON}, {B} {SL_B}
+sl_le\t{A} {SL_A} {MON}, còn lại chia đều {NGUOI}
 nhom\t{A} với {B} chia {MON}, {C} {MON_C}
 bao\t{A} bao
 bao_mon\t{A} bao {MON}
@@ -32,7 +33,7 @@ FIXTURE_ITEMS = ["Phở bò tái", "Trà đá", "Cơm tấm sườn", "Coca", "B
 
 def test_parse_seeds_and_validation():
     patterns, joiners = parse_seeds(FIXTURE_SEEDS)
-    assert len(patterns) == 10 and joiners == ["+", "với"]
+    assert len(patterns) == 11 and joiners == ["+", "với"]
     assert patterns[0].id == "s01"
     with pytest.raises(SeedError):
         parse_seeds("#joiners: và\nkhongco\t{A} bao")  # unknown family
@@ -98,6 +99,8 @@ def test_label_dsl():
         treats=[Treat(payer="Nam", covers=["Khôi"], items=[2])],
     )
     assert parse_label("1=Phước; 2=Khôi; bao=Khôi", 2).treats == [Treat(payer="Khôi")]
+    assert parse_label("1=Phước:2; 2=Khôi", 2, [3, 1]).assignments[0].units == [2]
+    assert parse_label("1=Phước:2,Khôi:1", 2, [3, 1]).assignments[0].weights == [2, 1]
     for bad in ["4=Phước", "1=Phước; 1=Khôi", "nguoi=Phước; 1=Khôi", "1=Phước:2,Khôi", "xx"]:
         with pytest.raises(LabelError):
             parse_label(bad, 3)
@@ -122,11 +125,36 @@ def test_labeled_tsv(tmp_path):
     p = tmp_path / "t.tsv"
     p.write_text(
         "id\titems\tsentence\tlabel\n"
-        "t1\tPhở bò | Trà đá\tPhước phở bò, Khôi trà đá\t1=Phước; 2=Khôi\n",
+        "t1\tPhở bò | Trà đá x3\tPhước phở bò, Khôi 2 trà đá\t1=Phước; 2=Khôi:2\n",
         encoding="utf-8",
     )
     (row,) = load_labeled_tsv(p)
-    assert row.items == ["Phở bò", "Trà đá"] and row.label.assignments[1].people == ["Khôi"]
+    assert row.items == ["Phở bò", "Trà đá"] and row.quantities == [1, 3]
+    assert row.label.assignments[1].units == [2]
     assert check(p) == 0
     p.write_text("id\titems\tsentence\tlabel\nt1\tPhở bò\tx\t3=Phước\n", encoding="utf-8")
     assert check(p) == 1
+
+
+def test_sl_le_units_with_free_and_fixed_quantities():
+    from aitra.parser.canonical import canonical
+
+    patterns, joiners = parse_seeds("#joiners: +\nsl_le\t{A} {SL_A} {MON}, còn lại chia đều {NGUOI}")
+    rng = random.Random(11)
+    for quantities in (None, [5.0, 1.0, 1.0]):
+        ex = sample_example(rng, patterns, joiners, ["Phước", "Nam", "Lan"], ["Bia Tiger", "Mực nướng", "Lẩu thái"], quantities)
+        (a,) = [x for x in ex.truth.assignments if x.units is not None]
+        assert sum(a.units) < ex.quantities[a.item]
+        assert canonical(ex.truth, 3, ex.quantities)["items"][a.item][0] != "units"
+        assert rules_agree(ex.sentence, ex), ex.sentence
+    with pytest.raises(SampleError):
+        sample_example(rng, patterns, joiners, ["Phước", "Nam"], ["Bia Tiger"], [1.0])
+
+
+def test_sl_counts_cover_fixed_quantity():
+    patterns, joiners = parse_seeds("#joiners: +\nsl\t{A} {SL_A} {MON}, {B} {SL_B}")
+    for seed in range(20):
+        ex = sample_example(random.Random(seed), patterns, joiners, ["Phước", "Nam"], ["Bia Tiger"], [4.0])
+        (a,) = ex.truth.assignments
+        assert a.units is None
+        assert ex.quantities == [4.0]

@@ -7,7 +7,8 @@ turns them into the schema's 0-based indices.
     nguoi=Phước,Khôi,Nam        everyone at the table (optional if all are named below)
     1=Phước                     item 1 is Phước's
     4=Phước,Khôi                item 4 shared equally
-    5=Phước:2,Nam:1             item 5 split 2:1
+    5=Phước:2,Nam:1             counts: Phước had 2 of item 5, Nam 1
+    5=Phước:2                   Phước had 2; the rest of the line goes to con_lai/everyone
     con_lai=Khôi,Nam            items not listed are shared by Khôi and Nam (omit = everyone)
     bao=Nam                     Nam pays the whole bill
     bao=Nam[4,5]                Nam pays for items 4 and 5
@@ -15,12 +16,18 @@ turns them into the schema's 0-based indices.
     bao=Nam(Khôi)[3]            Nam pays Khôi's share of item 3
 
 Example: ``1=Phước; 2=Phước; 3=Khôi; 4=Phước,Khôi``
+
+Counts become schema ``units`` or ``weights`` through ``assignment_from_counts`` (the same
+policy as the rule parser): fewer than the line's quantity → units, rest to ``default_people``.
 """
 
 from __future__ import annotations
 
 import re
 
+from collections.abc import Sequence
+
+from aitra.parser.canonical import assignment_from_counts
 from aitra.schema import Assignment, SplitInstruction, Treat
 
 _TREAT_RE = re.compile(r"^(?P<payer>[^()\[\]]+?)\s*(?:\((?P<covers>[^)]*)\))?\s*(?:\[(?P<items>[^\]]*)\])?$")
@@ -47,7 +54,7 @@ def _item(s: str, n_items: int) -> int:
     return k - 1
 
 
-def parse_label(label: str, n_items: int) -> SplitInstruction:
+def parse_label(label: str, n_items: int, quantities: Sequence[float | None] | None = None) -> SplitInstruction:
     people: list[str] = []
     explicit: list[str] | None = None
     assignments: dict[int, Assignment] = {}
@@ -99,7 +106,11 @@ def parse_label(label: str, n_items: int) -> SplitInstruction:
             if weights and len(weights) != len(names):
                 raise LabelError(f"item {key}: give a weight to every person or to none")
             add(names)
-            assignments[idx] = Assignment(item=idx, people=names, weights=weights or None)
+            if weights:
+                q = quantities[idx] if quantities is not None else None
+                assignments[idx] = assignment_from_counts(idx, names, weights, q)
+            else:
+                assignments[idx] = Assignment(item=idx, people=names)
 
     if explicit is not None:
         extra = [p for p in people if p not in explicit]

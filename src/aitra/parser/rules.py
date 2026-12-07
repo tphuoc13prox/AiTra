@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from aitra.parser.canonical import assignment_from_counts
 from aitra.parser.text import Token, fold, has_diacritics, tokenize, tokens_equal
 from aitra.schema import Assignment, LineItem, SplitInstruction, Treat
 
@@ -479,19 +480,23 @@ def _interpret(clause: list[Elem], st: _State, n_items: int) -> None:
         st.last_owner = owners
 
 
-def _weights(pairs: list[tuple[str, float | None]]) -> tuple[list[str], list[float] | None]:
+def _from_pairs(idx: int, pairs: list[tuple[str, float | None]], quantity: float | None) -> Assignment:
+    """Owners of one line; numbers said in the sentence are counts ("Phước 2 bia")."""
     names = [n for n, _ in pairs]
     if all(w is None for _, w in pairs):
-        return names, None
-    ws = [w if w is not None else 1.0 for _, w in pairs]
-    if len(set(ws)) == 1:
-        return names, None
-    return names, ws
+        return Assignment(item=idx, people=names)
+    counts = [w if w is not None else 1.0 for _, w in pairs]
+    return assignment_from_counts(idx, names, counts, quantity)
 
 
 def parse_split(sentence: str, items: Sequence[str | LineItem]) -> SplitInstruction:
-    """Parse a Vietnamese split sentence against the receipt's item list (rules baseline)."""
+    """Parse a Vietnamese split sentence against the receipt's item list (rules baseline).
+
+    Pass ``LineItem``s when the receipt is known: their ``quantity`` decides whether
+    "Phước 2 bia" means 2 of the line (``units``, rest to default_people) or a relative share.
+    """
     names = [it.name if isinstance(it, LineItem) else str(it) for it in items]
+    quantities = [it.quantity if isinstance(it, LineItem) else None for it in items]
     n_items = len(names)
     refs = _item_refs(names)
     drinks = tuple(i for i, n in enumerate(names) if is_drink(n))
@@ -514,23 +519,23 @@ def parse_split(sentence: str, items: Sequence[str | LineItem]) -> SplitInstruct
             raise ParseError("no person found in the sentence")
     people = st.people
 
-    final: dict[int, tuple[list[str], list[float] | None]] = {}
+    final: dict[int, Assignment] = {}
     for idx, val in st.soft.items():
         if idx in st.hard or idx in st.everyone_items or idx in st.all_but:
             continue
         if val == "everyone":
-            final[idx] = (list(people), None)
+            final[idx] = Assignment(item=idx, people=list(people))
         else:
             assert isinstance(val, list)
-            final[idx] = _weights(val)
+            final[idx] = _from_pairs(idx, val, quantities[idx])
     for idx in st.everyone_items:
-        final[idx] = (list(people), None)
+        final[idx] = Assignment(item=idx, people=list(people))
     for idx, excl in st.all_but.items():
         rest = [p for p in people if p not in excl]
         if rest:
-            final[idx] = (rest, None)
+            final[idx] = Assignment(item=idx, people=rest)
     for idx, pairs in st.hard.items():
-        final[idx] = _weights(pairs)
+        final[idx] = _from_pairs(idx, pairs, quantities[idx])
 
     default = st.default_people
     if st.default_all_but:
@@ -547,10 +552,10 @@ def parse_split(sentence: str, items: Sequence[str | LineItem]) -> SplitInstruct
 
     assignments = []
     for idx in sorted(final):
-        if 0 <= idx < n_items:
-            ppl, ws = final[idx]
-            if default is None and ws is None and set(ppl) == set(people):
-                continue  # same as the default: leave it out (canonical form is compared anyway)
-            assignments.append(Assignment(item=idx, people=ppl, weights=ws))
+        a = final[idx]
+        if not 0 <= idx < n_items:
+            continue
+        if default is None and a.weights is None and a.units is None and set(a.people) == set(people):
+            continue  # same as the default: leave it out (canonical form is compared anyway)
+        assignments.append(a)
     return SplitInstruction(people=people, assignments=assignments, default_people=default, treats=treats)
-

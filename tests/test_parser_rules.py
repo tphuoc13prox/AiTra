@@ -224,3 +224,33 @@ def test_unaccented_name_like_filler():
     assert exact_match(
         got, SplitInstruction(people=["Hoa", "Minh"], assignments=[Assignment(item=1, people=["Hoa", "Minh"], weights=[1, 2])]), 2
     )
+
+
+def test_units_when_count_below_quantity():
+    items = [LineItem(name="Bia Tiger", quantity=3, amount=60000), LineItem(name="Mực nướng", amount=120000)]
+    got = parse_split("Phước 2 bia, còn lại chia đều Phước Khôi Nam", items)
+    a = got.assignments[0]
+    assert a.units == [2] and a.weights is None
+    q = [3, 1]
+    gold = SplitInstruction(people=["Phước", "Khôi", "Nam"], assignments=[Assignment(item=0, people=["Phước"], units=[2])])
+    assert exact_match(got, gold, 2, q)
+    # 2 of 3 to Phước + the last one shared by all three
+    shares = dict(canonical(gold, 2, q)["items"][0])
+    from fractions import Fraction
+    assert shares["phước"] == Fraction(2, 3) + Fraction(1, 9)
+
+
+def test_counts_covering_the_line_equal_weights():
+    items = [LineItem(name="Bia Tiger", quantity=3, amount=60000)]
+    got = parse_split("Phước 2 bia, Nam 1", items)
+    as_weights = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=0, people=["Phước", "Nam"], weights=[2, 1])])
+    as_units = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=0, people=["Phước", "Nam"], units=[2, 1])])
+    assert exact_match(got, as_weights, 1, [3]) and exact_match(got, as_units, 1, [3])
+    got5 = parse_split("Phước 2 bia, Nam 1", [LineItem(name="Bia Tiger", quantity=5, amount=100000)])
+    assert got5.assignments[0].units == [2, 1]
+    assert not exact_match(got5, as_weights, 1, [5])
+
+
+def test_lone_count_without_quantity_is_units():
+    got = parse_split("Phước 2 bia, Nam mực", NHAU)
+    assert got.assignments[0].units == [2]

@@ -9,7 +9,8 @@ means person X alone had those items. Family-specific meaning:
 | deu       | everything split equally among the table                                    |
 | rieng     | only the {MON_X} ownership; everything else equal                           |
 | con_lai   | {MON_X} ownership; the rest shared by the roles that have no {MON_X}        |
-| sl        | {MON} split by quantity: weights {SL_X} for each role X with an {SL_X}      |
+| sl        | {MON} split by quantity: counts {SL_X} cover the whole line (weights)       |
+| sl_le     | role X took {SL_X} of {MON}; the rest of the line is shared (schema units)  |
 | nhom      | {MON} shared equally by the roles that have no {MON_X}/{SL_X}               |
 | bao       | {A} pays the whole bill                                                     |
 | bao_mon   | {A} pays for {MON}                                                          |
@@ -18,6 +19,8 @@ means person X alone had those items. Family-specific meaning:
 | tru       | {MON} shared by everyone except {A}                                         |
 
 "The table" = every role in the pattern plus, when the pattern has {NGUOI}, 0–3 extra people.
+Counts for ``sl``/``sl_le`` are chosen against the line's quantity by ``sample.py``, and turned
+into weights or units by ``assignment_from_counts`` (the same policy as the parser and labels).
 """
 
 from __future__ import annotations
@@ -25,6 +28,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+from aitra.parser.canonical import assignment_from_counts
+from aitra.schema import Assignment
 
 if TYPE_CHECKING:
     from aitra.data.splits.seeds import SeedPattern
@@ -38,11 +44,12 @@ class Fill:
     mon_role: dict[str, list[int]] = field(default_factory=dict)  # "A" -> indices for {MON_A}
     sl_role: dict[str, int] = field(default_factory=dict)  # "A" -> quantity for {SL_A}
     drinks: list[int] = field(default_factory=list)
+    quantities: list[float] = field(default_factory=list)
 
 
 @dataclass
 class Partial:
-    assignments: dict[int, tuple[list[str], list[float] | None]] = field(default_factory=dict)
+    assignments: dict[int, Assignment] = field(default_factory=dict)
     default_people: list[str] | None = None
     treats: list[dict] = field(default_factory=list)  # Treat kwargs
 
@@ -71,7 +78,7 @@ def _ownership(fill: Fill) -> Partial:
     part = Partial()
     for role, idxs in fill.mon_role.items():
         for i in idxs:
-            part.assignments[i] = ([fill.role_names[role]], None)
+            part.assignments[i] = Assignment(item=i, people=[fill.role_names[role]])
     return part
 
 
@@ -98,10 +105,13 @@ def _con_lai(fill: Fill, p) -> Partial:
 
 
 def _sl(fill: Fill, p) -> Partial:
+    """Used by sl and sl_le: the counts vs the line's quantity decide weights or units."""
     part = _ownership(fill)
     roles = sorted(fill.sl_role)
     for i in fill.mon:
-        part.assignments[i] = ([fill.role_names[r] for r in roles], [float(fill.sl_role[r]) for r in roles])
+        part.assignments[i] = assignment_from_counts(
+            i, [fill.role_names[r] for r in roles], [float(fill.sl_role[r]) for r in roles], fill.quantities[i]
+        )
     return part
 
 
@@ -109,7 +119,7 @@ def _nhom(fill: Fill, p) -> Partial:
     part = _ownership(fill)
     sharers = [fill.role_names[r] for r in _free_roles(p)]
     for i in fill.mon:
-        part.assignments[i] = (sharers, None)
+        part.assignments[i] = Assignment(item=i, people=sharers)
     return part
 
 
@@ -141,7 +151,7 @@ def _tru(fill: Fill, p) -> Partial:
     part = _ownership(fill)
     excluded = fill.role_names["A"]
     for i in fill.mon:
-        part.assignments[i] = ([x for x in fill.table if x != excluded], None)
+        part.assignments[i] = Assignment(item=i, people=[x for x in fill.table if x != excluded])
     return part
 
 
@@ -169,6 +179,10 @@ def _check_sl(p) -> str | None:
     return None if len(_sl_roles(p)) >= 2 else "needs at least two {SL_X}"
 
 
+def _check_sl_le(p) -> str | None:
+    return None if _sl_roles(p) else "needs at least one {SL_X}"
+
+
 def _check_nhom(p) -> str | None:
     if len(_free_roles(p)) < 2:
         return "needs at least two names without {MON_X} (who share {MON})"
@@ -190,6 +204,7 @@ FAMILIES: dict[str, Family] = {
         Family("rieng", (), _deu, _check_rieng),
         Family("con_lai", (), _con_lai, _check_con_lai),
         Family("sl", ("MON",), _sl, _check_sl),
+        Family("sl_le", ("MON",), _sl, _check_sl_le),
         Family("nhom", ("MON",), _nhom, _check_nhom),
         Family("bao", ("A",), _bao, is_treat=True),
         Family("bao_mon", ("A", "MON"), _bao_mon, is_treat=True),

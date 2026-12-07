@@ -56,7 +56,8 @@ def main(argv: list[str] | None = None) -> None:
         while written < args.n and tries < args.n * 20:
             tries += 1
             try:
-                ex = sample_example(rng, patterns, joiners, names, sampler.sample())
+                item_names, quantities = sampler.sample()
+                ex = sample_example(rng, patterns, joiners, names, item_names, quantities)
             except SampleError:
                 stats["sample_error"] += 1
                 continue

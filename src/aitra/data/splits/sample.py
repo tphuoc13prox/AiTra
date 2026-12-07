@@ -17,15 +17,16 @@ from aitra.data.splits.families import FAMILIES, Fill, Partial
 from aitra.data.splits.seeds import ROLES, SLOT_RE, SeedPattern
 from aitra.parser.rules import is_drink
 from aitra.parser.text import fold, tokenize
-from aitra.schema import Assignment, SplitInstruction, Treat
+from aitra.schema import SplitInstruction, Treat
 
-MAIN_FAMILIES = ("deu", "rieng", "con_lai", "sl", "nhom", "tru")
+MAIN_FAMILIES = ("deu", "rieng", "con_lai", "sl", "sl_le", "nhom", "tru")
 TREAT_FAMILIES = ("bao", "bao_mon", "bao_nuoc", "tra_phan")
 
 
 @dataclass
 class Example:
     items: list[str]
+    quantities: list[float]
     sentence: str
     truth: SplitInstruction
     seed_ids: list[str]
@@ -36,6 +37,7 @@ class Example:
     def to_json(self) -> dict:
         return {
             "items": self.items,
+            "quantities": self.quantities,
             "sentence": self.sentence,
             "truth": self.truth.model_dump(exclude={"schema_version"}),
             "seed_ids": self.seed_ids,
@@ -61,6 +63,33 @@ def item_mention(rng: random.Random, idx: int, items: list[str]) -> str:
     return rng.choices(options, weights)[0].lower()
 
 
+def _composition(rng: random.Random, total: int, k: int) -> list[int]:
+    """Random split of ``total`` into ``k`` positive integers."""
+    cuts = sorted(rng.sample(range(1, total), k - 1)) if k > 1 else []
+    bounds = [0, *cuts, total]
+    return [b - a for a, b in zip(bounds, bounds[1:])]
+
+
+def _choose_counts(rng: random.Random, family: str, k: int, quantity: float, free_quantity: bool) -> tuple[list[int], float]:
+    """Counts for sl (cover the line) or sl_le (less than the line), and the line's quantity."""
+    if free_quantity:
+        counts = [rng.choice([1, 1, 2, 2, 3, 4]) for _ in range(k)]
+        if family == "sl" and k > 1 and len(set(counts)) == 1:
+            counts[rng.randrange(k)] += 1  # equal counts would collapse to an equal split
+        extra = rng.randint(1, 3) if family == "sl_le" else 0
+        return counts, float(sum(counts) + extra)
+    if quantity != int(quantity):
+        raise SampleError("weighed line: no counts")
+    q = int(quantity)
+    if family == "sl":
+        if q < k:
+            raise SampleError("line quantity below the number of people")
+        return _composition(rng, q, k), float(q)
+    if q <= k:
+        raise SampleError("line quantity too small for a partial count")
+    return _composition(rng, rng.randint(k, q - 1), k), float(q)
+
+
 def _join(rng: random.Random, parts: list[str], joiners: list[str]) -> str:
     if len(parts) == 1:
         return parts[0]
@@ -82,14 +111,16 @@ def _fill_one(
     items: list[str],
     joiners: list[str],
     drinks: list[int],
+    quantities: list[float],
+    free_quantity: bool,
 ) -> tuple[str, Partial, dict[int, str], list[str]]:
     fam = FAMILIES[p.family]
     slots = set(p.slots)
-    fill = Fill(table=table, role_names=role_names, drinks=drinks)
+    fill = Fill(table=table, role_names=role_names, drinks=drinks, quantities=quantities)
     mentions: dict[int, str] = {}
 
-    def take(k: int) -> list[int]:
-        pool = [i for i in free_items if not (fam.needs_drink and i in drinks)]
+    def take(k: int, ok=lambda i: True) -> list[int]:
+        pool = [i for i in free_items if not (fam.needs_drink and i in drinks) and ok(i)]
         if len(pool) < k:
             raise SampleError("not enough items")
         got = rng.sample(pool, k)
@@ -97,19 +128,28 @@ def _fill_one(
             free_items.remove(i)
         return got
 
+    counted = p.family in ("sl", "sl_le")
     if "MON" in slots:
-        fill.mon = take(1 if p.family == "sl" else rng.choice([1, 1, 1, 2]))
+        if counted and not free_quantity:
+            # a counted line must hold enough units: >= people (sl), > people (sl_le), whole numbers
+            n_sl = sum(1 for r in ROLES if f"SL_{r}" in slots)
+            need = n_sl if p.family == "sl" else n_sl + 1
+            fill.mon = take(1, lambda i: quantities[i] == int(quantities[i]) and quantities[i] >= need)
+        else:
+            fill.mon = take(1 if counted else rng.choice([1, 1, 1, 2]))
     for r in ROLES:
         if f"MON_{r}" in slots:
             fill.mon_role[r] = take(rng.choice([1, 1, 2, 2, 3]))
-        if f"SL_{r}" in slots:
-            fill.sl_role[r] = rng.choice([1, 1, 2, 2, 3, 4])
+    sl_roles = [r for r in ROLES if f"SL_{r}" in slots]
+    if sl_roles:
+        if counted:
+            i = fill.mon[0]
+            counts, quantities[i] = _choose_counts(rng, p.family, len(sl_roles), quantities[i], free_quantity)
+        else:  # {SL_X} outside sl/sl_le: just a number in the text, no meaning
+            counts = [rng.choice([1, 2, 3]) for _ in sl_roles]
+        fill.sl_role = dict(zip(sl_roles, counts))
     if fam.needs_drink and not drinks:
         raise SampleError("bao_nuoc needs a drink on the receipt")
-    if p.family == "sl" and len(set(fill.sl_role.values())) == 1:
-        # equal quantities would collapse to an equal split; make the weights informative
-        r = rng.choice(sorted(fill.sl_role))
-        fill.sl_role[r] += 1
 
     numbers: list[str] = []
 
@@ -143,9 +183,16 @@ def sample_example(
     joiners: list[str],
     names: list[str],
     items: list[str],
+    quantities: list[float] | None = None,
     p_combo: float = 0.35,
 ) -> Example:
-    """One synthetic pair: a main-family pattern, sometimes followed by a treat pattern."""
+    """One synthetic pair: a main-family pattern, sometimes followed by a treat pattern.
+
+    ``quantities`` are the receipt's printed quantities (S2 receipts). If None (dish-list
+    fallback) every line is 1, except a counted line, whose quantity is chosen to fit the counts.
+    """
+    free_quantity = quantities is None
+    qs = [1.0] * len(items) if quantities is None else [float(q) for q in quantities]
     main = [p for p in patterns if p.family in MAIN_FAMILIES] or patterns
     treats = [p for p in patterns if p.family in TREAT_FAMILIES]
     chosen = [rng.choice(main)]
@@ -160,6 +207,9 @@ def sample_example(
         n_people = max(n_people, 2)
         if any(p.family in {"tru", "nhom"} for p in chosen):
             n_people = max(n_people, len(roles) + 1)  # someone outside the sharers / the excluded
+    n_people = min(n_people, len(names))
+    if n_people < len(roles) or (has_nguoi and n_people < 2):
+        raise SampleError("not enough names")
     picked = rng.sample(names, n_people)
     role_names = dict(zip(roles, picked))
     table = picked if has_names else [f"Người {i + 1}" for i in range(rng.randint(2, 6))]
@@ -169,7 +219,7 @@ def sample_example(
     parts, mentions, numbers = [], {}, []
     merged = Partial()
     for p in chosen:
-        text, part, ms, nums = _fill_one(rng, p, role_names, table, free_items, items, joiners, drinks)
+        text, part, ms, nums = _fill_one(rng, p, role_names, table, free_items, items, joiners, drinks, qs, free_quantity)
         parts.append(text)
         mentions.update(ms)
         numbers += nums
@@ -182,12 +232,13 @@ def sample_example(
         default = None
     truth = SplitInstruction(
         people=table,
-        assignments=[Assignment(item=i, people=pp, weights=ws) for i, (pp, ws) in sorted(merged.assignments.items())],
+        assignments=[merged.assignments[i] for i in sorted(merged.assignments)],
         default_people=default,
         treats=[Treat(**t) for t in merged.treats],
     )
     return Example(
         items=list(items),
+        quantities=qs,
         sentence=", ".join(parts),
         truth=truth,
         seed_ids=[p.id for p in chosen],

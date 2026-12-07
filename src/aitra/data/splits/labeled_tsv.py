@@ -4,12 +4,13 @@ Columns (tab-separated, UTF-8, header row required):
 
     id	items	sentence	label
 
-- ``items``: receipt lines in order, separated by `` | `` (item 1 first).
+- ``items``: receipt lines in order, separated by `` | `` (item 1 first). A line bought more
+  than once ends with its printed quantity: ``Bia Tiger x3``.
 - ``label``: the short format in ``label_dsl`` (item numbers are 1-based).
 
 Phuoc checks a file with (prints only line numbers and errors, never the sentences):
 
-    PYTHONPATH=src python -m aitra.data.splits.labeled_tsv D:/AiTraData/real/splits/test_sentences.tsv
+    PYTHONPATH=src python -m aitra.data.splits.labeled_tsv D:/AiTraData/real/sentences/test_sentences.tsv
 
 Claude sessions never run this on the test file; only the Gate 3 eval script loads it.
 """
@@ -17,6 +18,7 @@ Claude sessions never run this on the test file; only the Gate 3 eval script loa
 from __future__ import annotations
 
 import csv
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,12 +27,22 @@ from aitra.data.splits.label_dsl import LabelError, parse_label
 from aitra.schema import SplitInstruction
 
 COLUMNS = ["id", "items", "sentence", "label"]
+_QTY_RE = re.compile(r"^(?P<name>.*\S)\s+[xX×]\s*(?P<q>\d+(?:[.,]\d+)?)$")
+
+
+def parse_item(cell: str) -> tuple[str, float]:
+    """'Bia Tiger x3' → ('Bia Tiger', 3.0); 'Phở bò' → ('Phở bò', 1.0)."""
+    m = _QTY_RE.match(cell.strip())
+    if not m:
+        return cell.strip(), 1.0
+    return m.group("name"), float(m.group("q").replace(",", "."))
 
 
 @dataclass
 class LabeledSentence:
     id: str
     items: list[str]
+    quantities: list[float]
     sentence: str
     label: SplitInstruction
 
@@ -51,10 +63,12 @@ def _parse_row(row: list[str]) -> LabeledSentence:
     if len(row) < 4:
         raise LabelError(f"expected 4 columns, got {len(row)}")
     rid, items_s, sentence, label = (c.strip() for c in row[:4])
-    items = [x.strip() for x in items_s.split("|") if x.strip()]
+    parsed = [parse_item(x) for x in items_s.split("|") if x.strip()]
+    items = [n for n, _ in parsed]
+    quantities = [q for _, q in parsed]
     if not rid or not items or not sentence:
         raise LabelError("empty id, items or sentence")
-    return LabeledSentence(rid, items, sentence, parse_label(label, len(items)))
+    return LabeledSentence(rid, items, quantities, sentence, parse_label(label, len(items), quantities))
 
 
 def load_labeled_tsv(path: Path) -> list[LabeledSentence]:

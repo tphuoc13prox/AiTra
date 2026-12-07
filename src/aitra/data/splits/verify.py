@@ -22,10 +22,12 @@ from aitra.data.splits.sample import Example
 from aitra.parser.canonical import exact_match
 from aitra.parser.rules import PHRASES, ParseError, _annotate, _item_refs, is_drink, parse_split
 from aitra.parser.text import has_diacritics, norm_name, tokenize, tokens_equal
+from aitra.schema import LineItem
 
 # Which keyword kind each family must still contain after paraphrasing.
 FAMILY_MARKERS = {
     "deu": ("share", "everyone"),
+    "sl_le": ("share", "everyone", "rest"),
     "con_lai": ("rest",),
     "bao": ("treat",),
     "bao_mon": ("treat",),
@@ -87,8 +89,9 @@ def check_invariants(sentence: str, ex: Example) -> Check:
 
 
 def rules_agree(sentence: str, ex: Example) -> bool:
+    items = [LineItem(name=n, quantity=q, amount=0) for n, q in zip(ex.items, ex.quantities)]
     try:
-        return exact_match(parse_split(sentence, ex.items), ex.truth, len(ex.items))
+        return exact_match(parse_split(sentence, items), ex.truth, len(items), ex.quantities)
     except (ParseError, ValueError):
         return False
 
