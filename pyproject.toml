@@ -23,7 +23,7 @@ train = [
 data = []
 app = []
 eval = []
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "hypothesis>=6.170.32"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
