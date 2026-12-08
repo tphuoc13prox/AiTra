@@ -22,6 +22,10 @@ Gold formats
   e2e    : folder or JSONL of {"id", "amounts": {person: vnd}} or SplitResult-like {"shares": [...]}
 Prediction formats: folder of <id>.json or JSONL lines {"id", ...}; a missing or invalid
 prediction counts as a failure. e2e predictions may carry "latency_s".
+
+Sources (ADR-0003 1a): when units carry a source (own/web; from the manifest, the label's
+"source" or a JSONL "source" key), every metric is also reported per source under "by_source".
+The pass rule is decided on all units pooled; a source with fewer than 10 units is descriptive only.
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ from aitra.paths import REAL_DIR, REPO_ROOT, RESULTS_DIR
 from aitra.provenance import provenance
 
 RESULT_FORMAT = "aitra-eval/1"
+DESCRIPTIVE_MIN_N = 10  # per-source numbers on fewer units are descriptive only (ADR-0003 1a)
 
 
 @dataclass
@@ -105,8 +110,13 @@ def _metric_defs(component: str) -> tuple[str, list[MetricDef]]:
 # --------------------------------------------------------------------------------------------
 
 
-def load_gold(component: str, path: Path, ids: list[str] | None) -> dict[str, Any]:
-    """id -> gold object: Receipt (reader), (SplitInstruction, quantities) (parser), amounts (e2e)."""
+def load_gold(component: str, path: Path, ids: list[str] | None,
+              sources: dict[str, str | None] | None = None) -> dict[str, Any]:
+    """id -> gold object: Receipt (reader), (SplitInstruction, quantities) (parser), amounts (e2e).
+
+    If ``sources`` is a dict, it is filled with id -> source (own/web) where the gold carries one.
+    """
+    sources = {} if sources is None else sources
     if component == "parser" and Path(path).suffix.lower() == ".tsv":
         out = load_sentences_tsv(path)
         if ids is not None:
@@ -124,6 +134,7 @@ def load_gold(component: str, path: Path, ids: list[str] | None) -> dict[str, An
             lab = LabelRecord.model_validate(rec)
             if lab.exclude:
                 continue
+            sources[i] = lab.source
             if component == "reader":
                 if lab.receipt is None:
                     raise SystemExit(f"gold {i}: label has no receipt")
@@ -132,7 +143,10 @@ def load_gold(component: str, path: Path, ids: list[str] | None) -> dict[str, An
                 if lab.receipt is None or lab.split is None:
                     raise SystemExit(f"gold {i}: label has no receipt or split")
                 out[i] = (lab.split, [it.quantity for it in lab.receipt.items])
-        elif component == "reader":
+            continue
+        if isinstance(rec, dict) and rec.get("source") is not None:
+            sources[i] = str(rec["source"])
+        if component == "reader":
             r = parse_receipt(rec)
             if r is None:
                 raise SystemExit(f"gold {i}: invalid receipt")
@@ -181,11 +195,10 @@ def _check_parser_gold(gold: dict[str, Any]) -> dict[str, Any]:
 
 def score_system(component: str, gold: dict[str, Any], pred_path: Path) -> dict[str, Any]:
     preds = read_records(pred_path)
-    rows, extras, latency = [], [], []
-    missing = 0
+    rows, extras, latency, missing = [], [], [], []
     for i, g in gold.items():
         rec = preds.get(i)
-        missing += rec is None
+        missing.append(rec is None)
         if component == "reader":
             row = score_receipt(parse_receipt(rec), g)
         elif component == "parser":
@@ -193,7 +206,7 @@ def score_system(component: str, gold: dict[str, Any], pred_path: Path) -> dict[
             row = score_split(parse_split(rec), split, q)
         else:
             row = score_bill(parse_amounts(rec), g)
-            extras.extend(row.pop("_errors"))
+            extras.append(row.pop("_errors"))
             lat = rec.get("latency_s") if isinstance(rec, dict) else None
             latency.append(float(lat) if isinstance(lat, (int, float)) else np.nan)
         rows.append(row)
@@ -201,8 +214,9 @@ def score_system(component: str, gold: dict[str, Any], pred_path: Path) -> dict[
     return {
         "cols": cols,
         "stats": np.array([[r[c] for c in cols] for r in rows], dtype=float),
-        "missing_predictions": missing,
-        "person_errors": extras,
+        "missing": np.array(missing, dtype=bool),
+        "missing_predictions": int(sum(missing)),
+        "person_errors": extras,  # e2e: one list of per-person errors per unit
         "latency": np.array(latency, dtype=float),
     }
 
@@ -212,8 +226,9 @@ def summarize(component: str, scored: dict[str, Any], B: int, seed: int) -> dict
     out = {d.name: {**bs.bootstrap_ci(scored["stats"], d.fn(scored["cols"]), B, seed).as_dict(),
                     "higher_is_better": d.higher_is_better} for d in defs}
     if component == "e2e":
-        if scored["person_errors"]:
-            out["median_abs_err_per_person_vnd"] = {"value": float(np.median(scored["person_errors"])),
+        errors = [e for unit in scored["person_errors"] for e in unit]
+        if errors:
+            out["median_abs_err_per_person_vnd"] = {"value": float(np.median(errors)),
                                                     "higher_is_better": False, "ci": "not bootstrapped"}
         lat = scored["latency"]
         if len(lat) and not np.isnan(lat).any():
@@ -223,6 +238,40 @@ def summarize(component: str, scored: dict[str, Any], B: int, seed: int) -> dict
                 out[name] = {**bs.bootstrap_ci(col, m, B, seed).as_dict(), "higher_is_better": False}
         elif len(lat):
             out["latency_note"] = f"{int(np.isnan(lat).sum())} bills without latency_s; latency not reported"
+    return out
+
+
+def subset(scored: dict[str, Any], idx: np.ndarray) -> dict[str, Any]:
+    """The same scores restricted to units ``idx`` (rows in gold order)."""
+    return {
+        "cols": scored["cols"],
+        "stats": scored["stats"][idx],
+        "missing": scored["missing"][idx],
+        "missing_predictions": int(scored["missing"][idx].sum()),
+        "person_errors": [scored["person_errors"][i] for i in idx] if scored["person_errors"] else [],
+        "latency": scored["latency"][idx] if len(scored["latency"]) else scored["latency"],
+    }
+
+
+def by_source(component: str, scored: dict[str, dict], sources: list[str | None], sys_name: str,
+              baselines: list[str], B: int, seed: int) -> dict[str, Any]:
+    """Every metric per source, with its own bootstrap CI (ADR-0003 1a). Units without a source
+    are grouped as "unknown". Gains are shown per source but never decide a gate."""
+    primary, _ = _metric_defs(component)
+    labels = np.array([s or "unknown" for s in sources])
+    out = {}
+    for src in sorted(set(labels)):
+        idx = np.flatnonzero(labels == src)
+        sub = {n: subset(s, idx) for n, s in scored.items()}
+        g = {f"{sys_name} - {b}": gains(component, sub[sys_name], sub[b], B, seed) for b in baselines}
+        out[src] = {
+            "n_units": int(len(idx)),
+            "descriptive_only": bool(len(idx) < DESCRIPTIVE_MIN_N),
+            "systems": {n: summarize(component, s, B, seed) for n, s in sub.items()},
+            "missing_predictions": {n: s["missing_predictions"] for n, s in sub.items()},
+            "gains": g,
+            "gain_ci_low_above_0": {b: g[f"{sys_name} - {b}"][primary]["ci_low"] > 0 for b in baselines},
+        }
     return out
 
 
@@ -278,7 +327,7 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
     out_path = args.out or RESULTS_DIR / args.name / f"{args.component}.json"
 
     is_real = args.manifest is not None or any(is_real_path(p, real_dir) for p in inputs)
-    manifest_info, ids = None, None
+    manifest_info, ids, manifest_sources = None, None, {}
     if is_real:
         if not (args.gate and args.who and args.manifest):
             raise SystemExit("real test set: --gate, --who and --manifest are required (ADR-0003)")
@@ -295,6 +344,7 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
             raise SystemExit(f"manifest check failed ({len(problems)} problems), first: {problems[0]}")
         manifest_info = {"path": _relpath(args.manifest), "batch": manifest["batch"],
                          "list_sha256": manifest["list_sha256"]}
+        manifest_sources = manifest.get("sources") or {}
         gold_rel = None
         try:
             gold_rel = args.gold.resolve().relative_to(Path(manifest["root"]).resolve()).as_posix()
@@ -307,7 +357,9 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
         log_look(args.who, what, args.gate, manifest=manifest_info["path"], result=_relpath(out_path),
                  log_path=look_log)
 
-    gold = load_gold(args.component, args.gold, ids)
+    gold_sources: dict[str, str | None] = {}
+    gold = load_gold(args.component, args.gold, ids, gold_sources)
+    sources = [manifest_sources.get(i) or gold_sources.get(i) for i in gold]
     primary, _ = _metric_defs(args.component)
     scored = {sys_name: score_system(args.component, gold, sys_path)}
     for name, path in baselines:
@@ -326,12 +378,17 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
         "systems": {n: summarize(args.component, s, args.B, args.seed) for n, s in scored.items()},
         "missing_predictions": {n: s["missing_predictions"] for n, s in scored.items()},
         "gains": {},
-        "pass_rule": f"95% paired-bootstrap CI lower bound of ({sys_name} - baseline) on {primary} > 0",
+        "pass_rule": f"95% paired-bootstrap CI lower bound of ({sys_name} - baseline) on {primary} > 0, "
+                     "all units pooled (per-source numbers are reported, never decide)",
         "pass_rule_met": {},
         # ids and numbers only: no item names, merchants, sentences or person names (ADR-0003 section 6)
         "per_unit": {"ids": list(gold), **{n: {"cols": s["cols"], "rows": s["stats"].tolist()}
                                            for n, s in scored.items()}},
     }
+    if any(sources):
+        result["per_unit"]["source"] = sources
+        result["by_source"] = by_source(args.component, scored, sources, sys_name,
+                                        [n for n, _ in baselines], args.B, args.seed)
     for name, _ in baselines:
         g = gains(args.component, scored[sys_name], scored[name], args.B, args.seed)
         result["gains"][f"{sys_name} - {name}"] = g
@@ -356,6 +413,12 @@ def _print_summary(result: dict, out_path: Path) -> None:
         print(f"  {name:>14}: gain = {v['value']:+.3f} [{v['ci_low']:+.3f}, {v['ci_high']:+.3f}]")
     for name, ok in result["pass_rule_met"].items():
         print(f"  pass rule vs {name}: {'met' if ok else 'NOT met'}")
+    for src, part in result.get("by_source", {}).items():
+        note = " (descriptive only)" if part["descriptive_only"] else ""
+        for name, m in part["systems"].items():
+            v = m[p]
+            print(f"  [{src} n={part['n_units']}{note}] {name}: {p} = {v['value']:.3f} "
+                  f"[{v['ci_low']:.3f}, {v['ci_high']:.3f}]")
 
 
 if __name__ == "__main__":

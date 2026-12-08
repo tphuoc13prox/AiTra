@@ -173,6 +173,10 @@ def check_record(raw: dict, receipt_only: bool) -> tuple[LabelRecord | None, lis
             warnings.append("no split sentence yet")
         if rec.split is None:
             warnings.append("no split instruction yet")
+        if rec.source is None:
+            warnings.append("no source yet (own/web): needed before hashing")
+        elif rec.source == "web" and rec.venue is None:
+            warnings.append("web receipt without venue (eatery/grocery): needed before hashing")
     return (None if errors else rec), errors, warnings
 
 

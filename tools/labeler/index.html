@@ -79,6 +79,19 @@
     <div id="treats"></div></div>
   </div>
 
+  <div id="sourcesec">
+  <h2>Nguồn ảnh</h2>
+  <label class="f">Nguồn<select id="source">
+    <option value="">— chưa chọn —</option>
+    <option value="own">Tự chụp (own)</option>
+    <option value="web">Tải từ Pinterest (web)</option></select></label>
+  <label class="f">Loại quán<select id="venue">
+    <option value="">— chưa chọn —</option>
+    <option value="eatery">Quán ăn / nhà hàng / café</option>
+    <option value="grocery">Tạp hóa / siêu thị / cửa hàng tiện lợi</option></select></label>
+  <label class="f">Link pin<input id="source_url" placeholder="chỉ lưu trong file nhãn ở real\, không vào git"></label>
+  </div>
+
   <h2>Khác</h2>
   <label class="f">Loại khỏi test set<input id="exclude" type="checkbox" style="justify-self:start"></label>
   <label class="f">Lý do loại<input id="exclude_reason" placeholder="VD: không phải hóa đơn quán ăn"></label>
@@ -125,6 +138,7 @@ async function loadState(keep) {
     (st.unsupported.length ? `<br><span class="err">Định dạng không hỗ trợ (đổi sang JPG): ${st.unsupported.length} file</span>` : "") +
     (st.duplicates.length ? `<br><span class="err">Trùng tên: ${esc(st.duplicates.join(", "))}</span>` : "");
   $("splitsec").style.display = CFG.receipt_only ? "none" : "";
+  $("sourcesec").style.display = CFG.receipt_only ? "none" : "";
   const done = IMAGES.filter(i => i.status === "complete" || i.status === "excluded").length;
   $("items-list").innerHTML = `<div class="cfg">${done}/${IMAGES.length} xong</div>` + IMAGES.map(i =>
     `<div class="it ${i.stem === cur ? "sel" : ""}" onclick="openImg('${esc(i.stem)}')"><span class="dot ${i.status}"></span>${esc(i.name)}${i.locked ? " 🔒" : ""}</div>`).join("");
@@ -168,6 +182,7 @@ function fromRecord(rec) {
   }
   $("people").value = S.people.join(", ");
   $("exclude").checked = !!rec?.exclude; v("exclude_reason", rec?.exclude_reason); v("notes", rec?.notes);
+  v("source", rec?.source); v("venue", rec?.venue); v("source_url", rec?.source_url);
   renderItems(); renderSplit(); renderSum();
 }
 
@@ -263,7 +278,7 @@ $("people").onchange = () => {
   S.treats = S.treats.filter(t => P.includes(t.payer)); S.treats.forEach(t => t.covers = t.covers.filter(p => P.includes(p)));
   dirty = true; renderSplit();
 };
-["merchant","subtotal","discount","service_fee","vat","vat_included","total","sentence","exclude","exclude_reason","notes"].forEach(id => {
+["merchant","subtotal","discount","service_fee","vat","vat_included","total","sentence","exclude","exclude_reason","notes","source","venue","source_url"].forEach(id => {
   $(id).addEventListener("input", () => { dirty = true; renderSum(); }); $(id).addEventListener("change", renderSum);
 });
 
@@ -294,7 +309,9 @@ function toRecord() {
   }
   return {receipt, sentence: $("sentence").value.trim() || null, split,
           exclude: $("exclude").checked, exclude_reason: $("exclude_reason").value.trim() || null,
-          notes: $("notes").value.trim(), labeler: CFG.labeler};
+          notes: $("notes").value.trim(), labeler: CFG.labeler,
+          source: $("source").value || null, venue: $("venue").value || null,
+          source_url: $("source_url").value.trim()};
 }
 
 function showMsgs(res) {

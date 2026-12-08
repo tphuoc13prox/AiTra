@@ -21,15 +21,21 @@ def _receipt(i):
                    total=10000 * (i + 1) + 10000)
 
 
-def make_real(root: Path, n=12):
+def _source(i):
+    return "own" if i % 4 == 0 else "web"
+
+
+def make_real(root: Path, n=12, source=_source, venue=lambda i: "eatery"):
     (root / "images").mkdir(parents=True)
     (root / "labels").mkdir()
     for i in range(n):
         stem = f"20261207-{i:02d}"
         (root / "images" / f"{stem}.jpg").write_bytes(b"fake jpeg %d" % i)
         split = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A"])])
+        src = source(i)
         rec = LabelRecord(image=f"{stem}.jpg", receipt=_receipt(i), sentence="A ăn món 1", split=split,
-                          exclude=(i == n - 1))
+                          exclude=(i == n - 1), source=src, venue=venue(i) if src else None,
+                          source_url="https://example.test/pin/%d" % i if src == "web" else "")
         (root / "labels" / f"{stem}.json").write_text(rec.model_dump_json(), encoding="utf-8")
     return [f"20261207-{i:02d}" for i in range(n - 1)]
 
@@ -53,6 +59,44 @@ def test_manifest_build_and_verify(tmp_path):
     assert verify_manifest(m) == []
     (real / "labels" / f"{ids[0]}.json").write_text("{}", encoding="utf-8")
     assert any("changed" in p for p in verify_manifest(m))
+
+
+def test_manifest_records_source_without_urls(tmp_path):
+    real = tmp_path / "real"
+    ids = make_real(real)  # 11 scored: ids 0, 4, 8 own
+    m = build_manifest(real, "A")
+    c = m["counts"]
+    assert (c["scored_own"], c["scored_web"], c["scored_source_missing"]) == (3, 8, 0)
+    assert m["sources"][ids[0]] == "own" and m["sources"][ids[1]] == "web"
+    img = {e["path"]: e for e in m["files"]}
+    assert img[f"images/{ids[1]}.jpg"]["source"] == "web" and "source" not in img[f"labels/{ids[1]}.json"]
+    assert "example.test" not in json.dumps(m)  # pin URLs stay in the label files
+    m["files"][0]["source"] = "own" if m["files"][0].get("source") == "web" else "web"
+    assert any("list_sha256" in p for p in verify_manifest(m))  # a hand-edited source is detected
+
+
+def test_hash_script_blocks_missing_source_grocery_cap_and_duplicates(tmp_path, capsys):
+    import hash_test_set
+    out = tmp_path / "m.json"
+    real = tmp_path / "r1"
+    make_real(real, n=4, source=lambda i: None if i == 1 else "web")
+    assert hash_test_set.main(["--root", str(real), "--batch", "A", "--out", str(out)]) == 2
+    assert not out.exists() and "no source" in capsys.readouterr().out
+
+    real = tmp_path / "r2"
+    make_real(real, n=6, source=lambda i: "web", venue=lambda i: "grocery" if i < 2 else "eatery")
+    assert hash_test_set.main(["--root", str(real), "--batch", "A", "--out", str(out)]) == 2
+    assert "grocery-cap" in capsys.readouterr().out  # 2 of 5 > 20%
+
+    real = tmp_path / "r3"
+    make_real(real, n=6, source=lambda i: "web")
+    assert hash_test_set.main(["--root", str(real), "--batch", "A", "--out", str(out)]) == 0
+    assert "descriptive only" in capsys.readouterr().out  # 5 web < 10
+    (real / "images" / "late.jpg").write_bytes(b"fake jpeg 0")  # re-download of a batch A image
+    out_b = tmp_path / "mb.json"
+    assert hash_test_set.main(["--root", str(real), "--batch", "B", "--out", str(out_b),
+                               "--exclude-manifest", str(out)]) == 2
+    assert "byte-identical" in capsys.readouterr().out and not out_b.exists()
 
 
 def test_hash_script_batches(tmp_path, capsys):
@@ -121,6 +165,14 @@ def test_runner_real_set_rules(tmp_path):
     full = base + ["--gate", "gate2", "--who", "S1+S5", "--manifest", str(man)]
     res = main(full + ["--out", str(tmp_path / "a.json")], **kw)
     assert res["real_test_set"] and res["manifest"]["batch"] == "A" and res["n_units"] == 11
+    # per source (ADR-0003 1a): own = ids 0, 4, 8; both groups < 10 receipts, so descriptive only
+    bysrc = res["by_source"]
+    assert set(bysrc) == {"own", "web"} and bysrc["own"]["n_units"] == 3 and bysrc["web"]["n_units"] == 8
+    assert bysrc["own"]["descriptive_only"] and bysrc["web"]["descriptive_only"]
+    assert bysrc["web"]["systems"]["ft"]["total_match_rate"]["value"] == pytest.approx(7 / 8)  # id 10 wrong
+    assert "zs" in res["pass_rule_met"] and "pooled" in res["pass_rule"]
+    assert res["per_unit"]["source"].count("own") == 3
+    assert "example.test" not in (tmp_path / "a.json").read_text(encoding="utf-8")
     looks = read_looks(log)
     assert len(looks) == 1 and looks[0]["gate"] == "gate2" and looks[0]["what"].startswith("eval:reader")
 
@@ -165,6 +217,17 @@ def test_runner_parser_and_e2e(tmp_path):
     m = res["systems"]["pipe"]
     assert m["bills_all_within_1000"]["value"] == 0.2  # i = 0, 1
     assert m["latency_median_s"]["value"] == pytest.approx(6.5)
+    assert "by_source" not in res
+
+    g.write_text("\n".join(json.dumps({"id": f"b{i}", "amounts": {"A": 100000, "B": 50000},
+                                       "source": "own" if i < 2 else "web"}) for i in range(10)),
+                 encoding="utf-8")
+    res = main(["e2e", "--name", "e", "--gold", str(g), "--system", f"pipe={p}", "--out", str(tmp_path / "e2.json"),
+                "--B", "500"], look_log=tmp_path / "l.csv", real_dir=tmp_path / "no")
+    own, web = res["by_source"]["own"]["systems"]["pipe"], res["by_source"]["web"]["systems"]["pipe"]
+    assert own["bills_all_within_1000"]["value"] == 1.0 and web["bills_all_within_1000"]["value"] == 0.0
+    assert own["mean_abs_err_per_person_vnd"]["value"] == pytest.approx(250)  # errors 0, 0, 1000, 0
+    assert web["latency_median_s"]["value"] == pytest.approx(7.5)
 
 
 def test_runner_parser_tsv_and_sentence_batch(tmp_path, capsys):
