@@ -101,6 +101,9 @@ def test_label_dsl():
     assert parse_label("1=Phước; 2=Khôi; bao=Khôi", 2).treats == [Treat(payer="Khôi")]
     assert parse_label("1=Phước:2; 2=Khôi", 2, [3, 1]).assignments[0].units == [2]
     assert parse_label("1=Phước:2,Khôi:1", 2, [3, 1]).assignments[0].weights == [2, 1]
+    for bad_counts in ("1=Phước:2", "1=Phước:2,Khôi:1"):  # line 1 has no xN: quantity 1
+        with pytest.raises(LabelError):
+            parse_label(bad_counts, 2, [1, 1])
     for bad in ["4=Phước", "1=Phước; 1=Khôi", "nguoi=Phước; 1=Khôi", "1=Phước:2,Khôi", "xx"]:
         with pytest.raises(LabelError):
             parse_label(bad, 3)

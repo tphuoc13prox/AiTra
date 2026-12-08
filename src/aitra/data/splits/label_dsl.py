@@ -108,6 +108,9 @@ def parse_label(label: str, n_items: int, quantities: Sequence[float | None] | N
             add(names)
             if weights:
                 q = quantities[idx] if quantities is not None else None
+                if q is not None and sum(weights) > q:
+                    # a line without "xN" is 1 unit: "1=Phước:2" there is a labeling error
+                    raise LabelError(f"item {key}: counts {sum(weights):g} > quantity {q:g} (add xN to the item)")
                 assignments[idx] = assignment_from_counts(idx, names, weights, q)
             else:
                 assignments[idx] = Assignment(item=idx, people=names)
