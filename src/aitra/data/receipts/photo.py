@@ -18,6 +18,11 @@ is only drawn where it does not touch them. The merchant is either fully in the 
 by the top edge; when it is cut off, ``params["merchant_visible"]`` is False and the label's merchant
 becomes null (done by the generator). Nothing else in the label changes.
 
+Legibility: after lighting, noise and blur, the contrast between ink and paper is measured inside every
+priced-line box (ink positions known from the render). If the faintest box is below ``MIN_CONTRAST``,
+all lighting, shadow, noise and blur strengths are scaled down together (``SOFTEN_STEPS``) and redone;
+``params["soften"]`` records the factor used and ``params["contrast"]`` the result.
+
 All randomness comes from the ``numpy.random.Generator`` passed in.
 """
 
@@ -32,6 +37,10 @@ MAX_LONG_SIDE = 2000  # px of the output photo
 MIN_SCALE = 0.75  # never shrink the printed text more than this (18 px font -> 13.5 px)
 HAND_P = 0.3  # chance of trying to draw a hand (skipped when no placement avoids the priced lines)
 HEADER_CUT_P = 0.15  # chance that the frame's top edge cuts into the header
+# Lighting, shadows, noise and blur are scaled by these factors in turn until the faintest priced line
+# reaches MIN_CONTRAST (mean paper minus mean ink luminance, 0-255, measured before JPEG).
+SOFTEN_STEPS = (1.0, 0.75, 0.5, 0.3, 0.15, 0.0)
+MIN_CONTRAST = 35.0
 
 
 def _r(x: float, nd: int = 3) -> float:
@@ -82,11 +91,15 @@ PAPER_KINDS = {"white": 0.45, "grey": 0.25, "yellowed": 0.22, "tinted": 0.08}
 _TINTS = [(1.0, 0.90, 0.93), (0.90, 0.95, 1.0), (0.91, 1.0, 0.92), (1.0, 0.98, 0.80)]
 
 
-def _paper(gray: np.ndarray, rng: np.random.Generator, p: dict) -> tuple[np.ndarray, np.ndarray, float]:
-    """Faded ink, crumple, folds and curl, then paper and ink colours. Returns rgb, alpha, max displacement."""
+def _paper(gray: np.ndarray, rng: np.random.Generator, p: dict):
+    """Faded ink, crumple, folds and curl, then paper and ink colours.
+
+    Returns rgb, alpha, max displacement and where the ink was printed (0..1, before fading, same warp).
+    """
     h, w = gray.shape
     paper_level = float(np.percentile(gray, 90))
     ink_level = float(gray.min())
+    printed = np.clip((paper_level - gray) / max(20.0, paper_level - ink_level), 0.0, 1.0)
 
     # Faded thermal ink.
     p["fade"] = _r(rng.uniform(0.0, 0.4))
@@ -145,6 +158,7 @@ def _paper(gray: np.ndarray, rng: np.random.Generator, p: dict) -> tuple[np.ndar
         shade *= 1.0 - cshade * (prof_l * amp_l + prof_r * amp_r)
 
     gray = remap(gray, yy + dy, xx + dx, paper_level)
+    printed = remap(printed, yy + dy, xx + dx, 0.0)
     alpha = remap(np.ones_like(gray), yy + dy, xx + dx, 0.0)
     disp = p["crumple_px"] + kink_max + p["curl_px"] + 3.0
 
@@ -167,7 +181,7 @@ def _paper(gray: np.ndarray, rng: np.random.Generator, p: dict) -> tuple[np.ndar
     cov = np.clip((paper_level - gray) / max(20.0, paper_level - ink_level), 0.0, 1.0)[..., None]
     rgb = (paper_rgb * 255.0)[None, None, :] * (1.0 - cov) + ink_rgb[None, None, :] * cov
     rgb = rgb * shade[..., None] + rng.normal(0.0, rng.uniform(0.5, 2.5), size=(h, w, 1))
-    return rgb.astype(np.float32), alpha, disp
+    return rgb.astype(np.float32), alpha, disp, printed
 
 
 # -------------------------------------------------------------------------------------- background
@@ -371,7 +385,7 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
     gray = np.asarray(img, dtype=np.float32)
     h, w = gray.shape
     p: dict = {"level": "photo"}
-    rgb, alpha, disp = _paper(gray, rng, p)
+    rgb, alpha, disp, printed = _paper(gray, rng, p)
 
     # Geometry: rotation, keystone (phone tilted toward the table), foreshortening, corner jitter.
     p["angle"] = _r(rng.uniform(-8, 8) if rng.random() < 0.65 else rng.uniform(-20, 20))
@@ -462,8 +476,11 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
     quad1 = [(x - left, y - top) for x, y in quad]
     paper = Image.fromarray(rgba, "RGBA").transform((W1, H1), Image.PERSPECTIVE, perspective_coeffs(quad1, src),
                                                     Image.BICUBIC)
+    ink_img = Image.fromarray((printed * 255.0).clip(0, 255).astype(np.uint8), "L").transform(
+        (W1, H1), Image.PERSPECTIVE, perspective_coeffs(quad1, src), Image.BILINEAR)
     if (W, H) != (W1, H1):
         paper = paper.resize((W, H), Image.BICUBIC)
+        ink_img = ink_img.resize((W, H), Image.BILINEAR)
     quad_f = to_frame(quad)
     label_f = [to_frame(poly) for poly in label_polys]
     merchant_f = [to_frame(poly) for poly in merchant_polys] if p["merchant_visible"] else []
@@ -495,22 +512,23 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
             out = _paint_hand(rng, out, hand_img, hand)
             p["hand"] = hand
 
-    # Shadows: a phone held above, or a half-plane (arm, person).
+    # Everything after this point is lighting, noise and blur. Their random draws are made once; if the
+    # priced lines come out too faint, all of them are scaled down together (``soften``) and redone.
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    p["phone_shadow"] = 0.0
-    if rng.random() < 0.2:
+    p["phone_shadow"], phone_mask = 0.0, None
+    if rng.random() < 0.2:  # a phone held above the table
         p["phone_shadow"] = _r(rng.uniform(0.2, 0.45))
         sl = Image.new("L", (W, H), 0)
         pcx, pcy = rng.uniform(0, W), rng.choice([rng.uniform(-0.1, 0.25), rng.uniform(0.75, 1.1)]) * H
         ImageDraw.Draw(sl).polygon(_rot_rect(pcx, pcy, 0.5 * max(W, H), 0.25 * max(W, H), rng.uniform(0, np.pi)),
                                    fill=255)
-        out = out * (1.0 - p["phone_shadow"] * _blur_mask(sl, rng.uniform(20, 60)))[..., None]
-    p["shadow"] = 0.0
-    if rng.random() < 0.35:
+        phone_mask = _blur_mask(sl, rng.uniform(20, 60))
+    p["shadow"], half_mask = 0.0, None
+    if rng.random() < 0.35:  # an arm or a person: a darkened half-plane
         p["shadow"] = _r(rng.uniform(0.15, 0.5))
         t = rng.uniform(0, 2 * np.pi)
         d = (xx - W * rng.uniform(0.2, 0.8)) * np.cos(t) + (yy - H * rng.uniform(0.2, 0.8)) * np.sin(t)
-        out = out * (1.0 - p["shadow"] * _sigmoid(d / (max(W, H) * rng.uniform(0.02, 0.12))))[..., None]
+        half_mask = _sigmoid(d / (max(W, H) * rng.uniform(0.02, 0.12)))
 
     # Restaurant light: dim or normal, colour cast, ramp and vignette, flash hotspot, glare.
     dim = bool(rng.random() < 0.35)
@@ -526,54 +544,100 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
         cast = list(rng.uniform(0.95, 1.05, size=3))
         p["cast"] = "neutral"
     p["cast_rgb"] = [_r(c) for c in cast]
+    cast_arr = np.array(p["cast_rgb"], dtype=np.float32)[None, None, :]
     p["light_ramp"], p["vignette"] = _r(rng.uniform(0, 0.4)), _r(rng.uniform(0, 0.5))
     t = rng.uniform(0, 2 * np.pi)
     ramp = np.cos(t) * xx / W + np.sin(t) * yy / H
     ramp = (ramp - ramp.min()) / max(1e-6, float(ramp.max() - ramp.min()))
     r2 = ((xx / W - 0.5) ** 2 + (yy / H - 0.5) ** 2) / 0.5
-    illum = gain * (1.0 - p["light_ramp"] * ramp) * (1.0 - p["vignette"] * r2)
-    out = out * illum[..., None] * np.array(cast, dtype=np.float32)[None, None, :]
     qc = np.mean(np.array(quad_f), axis=0)
     diag = float(np.hypot(W, H))
-    p["flash"] = 0.0
+    p["flash"], flash_g = 0.0, None
     if rng.random() < (0.45 if dim else 0.2):
         p["flash"] = _r(rng.uniform(0.2, 0.55))
         fx, fy = qc + rng.normal(0, 0.1, size=2) * np.array([W, H])
         sig = rng.uniform(0.12, 0.3) * diag
-        g = np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2 * sig ** 2))
-        out = out + p["flash"] * (255.0 - out) * g[..., None]
-    p["glare"] = 0.0
-    if rng.random() < 0.15:  # specular glare: elongated, capped so ink stays darker than paper
+        flash_g = np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2 * sig ** 2))[..., None]
+    p["glare"], glare_g = 0.0, None
+    if rng.random() < 0.15:  # specular glare: elongated
         p["glare"] = _r(rng.uniform(0.25, 0.55))
         gx0, gy0 = qc + rng.normal(0, 0.2, size=2) * np.array([W, H])
         ga = rng.uniform(0, np.pi)
         u = (xx - gx0) * np.cos(ga) + (yy - gy0) * np.sin(ga)
         v = -(xx - gx0) * np.sin(ga) + (yy - gy0) * np.cos(ga)
         su, sv = rng.uniform(0.1, 0.3) * diag, rng.uniform(0.02, 0.06) * diag
-        g = np.exp(-(u ** 2 / (2 * su ** 2) + v ** 2 / (2 * sv ** 2)))
-        out = out + p["glare"] * (255.0 - out.clip(0, 255)) * g[..., None]
+        glare_g = np.exp(-(u ** 2 / (2 * su ** 2) + v ** 2 / (2 * sv ** 2)))[..., None]
 
     # Sensor noise (worse in low light): luminance and chroma.
     p["sigma"] = _r(rng.uniform(1.5, 5.0) + (1.0 - gain) * rng.uniform(5, 14))
-    out = out + rng.normal(0, p["sigma"], size=(H, W, 1)) + rng.normal(0, p["sigma"] * 0.4, size=(H, W, 3))
-    photo_img = Image.fromarray(out.clip(0, 255).astype(np.uint8), "RGB")
+    noise_l = rng.normal(0, 1.0, size=(H, W, 1)).astype(np.float32)
+    noise_c = rng.normal(0, 0.4, size=(H, W, 3)).astype(np.float32)
 
     # Blur: defocus or hand shake (more shake in dim light).
     p["blur"], p["motion"] = 0.0, None
     k = rng.random()
-    motion_p = 0.25 + (0.15 if dim else 0.0)
     if k < 0.4:
         p["blur"] = _r(rng.uniform(0.3, 1.3))
-        photo_img = photo_img.filter(ImageFilter.GaussianBlur(p["blur"]))
-    elif k < 0.4 + motion_p:
-        length, ang = int(rng.integers(3, 7)), float(rng.uniform(0, np.pi))
-        p["motion"] = {"length": length, "angle": _r(ang)}
-        photo_img = Image.fromarray(_motion_blur(np.asarray(photo_img, dtype=np.float32), length, ang)
-                                    .clip(0, 255).astype(np.uint8), "RGB")
+    elif k < 0.4 + 0.25 + (0.15 if dim else 0.0):
+        p["motion"] = {"length": int(rng.integers(3, 7)), "angle": _r(rng.uniform(0, np.pi))}
     p["jpeg_first"] = int(rng.integers(40, 90)) if rng.random() < 0.5 else None
+    p["jpeg_quality"] = int(rng.integers(45, 90))
+
+    def finish(soft: float) -> Image.Image:
+        o = out.copy()
+        if phone_mask is not None:
+            o *= (1.0 - p["phone_shadow"] * soft * phone_mask)[..., None]
+        if half_mask is not None:
+            o *= (1.0 - p["shadow"] * soft * half_mask)[..., None]
+        g = 1.0 - (1.0 - gain) * soft
+        illum = g * (1.0 - p["light_ramp"] * soft * ramp) * (1.0 - p["vignette"] * soft * r2)
+        o = o * illum[..., None] * cast_arr
+        if flash_g is not None:
+            o = o + p["flash"] * soft * (255.0 - o) * flash_g
+        if glare_g is not None:
+            o = o + p["glare"] * soft * (255.0 - o.clip(0, 255)) * glare_g
+        sigma = max(1.0, p["sigma"] * soft)
+        o = o + (noise_l + noise_c) * sigma
+        img_out = Image.fromarray(o.clip(0, 255).astype(np.uint8), "RGB")
+        if p["blur"] * soft > 0.2:
+            img_out = img_out.filter(ImageFilter.GaussianBlur(p["blur"] * soft))
+        if p["motion"] and round(p["motion"]["length"] * soft) >= 3:
+            img_out = Image.fromarray(_motion_blur(np.asarray(img_out, dtype=np.float32),
+                                                   round(p["motion"]["length"] * soft), p["motion"]["angle"])
+                                      .clip(0, 255).astype(np.uint8), "RGB")
+        return img_out
+
+    # Legibility of every priced line: (mean paper - mean ink) luminance inside each text box,
+    # with the ink positions known from the render. The worst box must reach MIN_CONTRAST.
+    seg_img = Image.new("I", (W, H), 0)
+    sd = ImageDraw.Draw(seg_img)
+    for i, poly in enumerate(label_f + merchant_f):
+        sd.polygon(poly, fill=i + 1)
+    seg = np.asarray(seg_img).astype(np.int64)
+    ink_f = np.asarray(ink_img)
+    nseg = len(label_f) + len(merchant_f) + 1
+    ink_px, paper_px = (ink_f > 153) & (seg > 0), (ink_f < 8) & (seg > 0) & (am[..., 0] > 0.95)
+
+    def legibility(img_out: Image.Image) -> float:
+        Y = np.asarray(img_out, dtype=np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        ci = np.bincount(seg[ink_px], minlength=nseg)
+        cp = np.bincount(seg[paper_px], minlength=nseg)
+        si = np.bincount(seg[ink_px], weights=Y[ink_px], minlength=nseg)
+        sp = np.bincount(seg[paper_px], weights=Y[paper_px], minlength=nseg)
+        ok = (ci >= 4) & (cp >= 10)
+        ok[0] = False
+        if not ok.any():
+            return 255.0
+        return float(np.min(sp[ok] / cp[ok] - si[ok] / ci[ok]))
+
+    for soft in SOFTEN_STEPS:
+        photo_img = finish(soft)
+        contrast = legibility(photo_img)
+        if contrast >= MIN_CONTRAST:
+            break
+    p["soften"], p["contrast"] = soft, _r(contrast, 1)
     if p["jpeg_first"]:
         photo_img = _jpeg(photo_img, p["jpeg_first"])
-    p["jpeg_quality"] = int(rng.integers(45, 90))
     if debug is not None:
         debug.update(protected=protected, label_polys=label_f, merchant_polys=merchant_f, quad=quad_f,
                      merchant_all=[to_frame(poly) for poly in merchant_polys],
