@@ -7,8 +7,14 @@ Levels:
   perspective and tilt, table background, cast shadow, uneven lighting, blur or motion blur,
   resampling, sensor noise, colour cast, double JPEG.
 - ``mixed``: per sample, one of the above (weights in ``MIX_WEIGHTS``), chosen from the same seed.
+- ``photo`` (v2): a hand-held phone photo in a restaurant; see ``photo.py``. Needs the render's text
+  boxes so that priced lines and totals always stay visible.
+- ``mixed_photo`` (v2 sets): per sample, light, heavy or photo (weights in ``MIX_PHOTO_WEIGHTS``).
 
-Labels never change with noise: every step only moves or degrades pixels of the printed receipt.
+The v1 levels (none, light, heavy, mixed) are unchanged: same seed, same bytes.
+
+Labels never change with noise, with one exception: a ``photo`` crop may cut the merchant line off
+the top of the frame, and then the generator sets the label's merchant to null.
 All randomness comes from the ``numpy.random.Generator`` passed in, so a (seed, index) pair
 always gives the same image.
 """
@@ -20,15 +26,29 @@ import io
 import numpy as np
 from PIL import Image, ImageFilter
 
-NOISE_LEVELS = ("none", "light", "heavy", "mixed")
+NOISE_LEVELS = ("none", "light", "heavy", "mixed", "photo", "mixed_photo")
 MIX_WEIGHTS = {"none": 0.05, "light": 0.30, "heavy": 0.65}
+MIX_PHOTO_WEIGHTS = {"light": 0.05, "heavy": 0.15, "photo": 0.80}
 _TINT = np.array([255, 252, 245], dtype=np.float32) / 255.0
 
 
-def degrade(img: Image.Image, rng: np.random.Generator, level: str) -> tuple[Image.Image, dict]:
-    """Return an RGB image and the parameters used. ``img`` is the clean grayscale render."""
+def degrade(img: Image.Image, rng: np.random.Generator, level: str,
+            boxes: dict | None = None) -> tuple[Image.Image, dict]:
+    """Return an RGB image and the parameters used. ``img`` is the clean grayscale render;
+    ``boxes`` is ``render_receipt``'s ``info["text_boxes"]`` (needed by ``photo``)."""
     if level not in NOISE_LEVELS:
         raise ValueError(f"noise level {level!r} not in {NOISE_LEVELS}")
+    if level == "mixed_photo":
+        keys = list(MIX_PHOTO_WEIGHTS)
+        level = str(rng.choice(keys, p=[MIX_PHOTO_WEIGHTS[k] for k in keys]))
+        photo, params = degrade(img, rng, level, boxes)
+        return photo, {**params, "mixed": True}
+    if level == "photo":
+        if boxes is None:
+            raise ValueError("noise level 'photo' needs the render's text boxes")
+        from .photo import photo as _photo
+
+        return _photo(img, rng, boxes)
     if level == "mixed":
         keys = list(MIX_WEIGHTS)
         level = str(rng.choice(keys, p=[MIX_WEIGHTS[k] for k in keys]))

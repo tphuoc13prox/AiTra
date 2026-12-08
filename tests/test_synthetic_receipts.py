@@ -206,3 +206,109 @@ def test_generate_small_set(tmp_path: Path):
 def test_catalog_names_drawable():
     cat, _, fonts = prepare()
     assert fonts and len(cat.names) > 5000
+
+
+# ------------------------------------------------------------------ v2 photo transforms
+
+def _render_toy(i: int):
+    from aitra.data.receipts.render import render_receipt
+
+    r, layout = sample_receipt(random.Random(f"photo-{i}"), toy_catalog(), load_field_labels(), FONTS)
+    img, info = render_receipt(r, layout)
+    return r, img, info["text_boxes"]
+
+
+def _inside(poly, size):
+    W, H = size
+    return all(-0.5 <= x <= W + 0.5 and -0.5 <= y <= H + 0.5 for x, y in poly)
+
+
+@needs_fonts
+def test_photo_keeps_priced_lines_and_total_visible(monkeypatch):
+    """Frame always holds every priced line and the totals; hands never touch them; merchant all or nothing."""
+    import numpy as np
+
+    import aitra.data.receipts.photo as ph
+
+    monkeypatch.setattr(ph, "HAND_P", 1.0)
+    monkeypatch.setattr(ph, "HEADER_CUT_P", 0.5)
+    hands = cut = 0
+    for i in range(40):
+        r, img, boxes = _render_toy(i)
+        assert boxes["label"] and (bool(boxes["merchant"]) == (r.merchant is not None))
+        dbg: dict = {}
+        photo, p = ph.photo(img, np.random.default_rng(i), boxes, debug=dbg)
+        assert photo.size == dbg["size"] and max(photo.size) <= ph.MAX_LONG_SIDE + 1
+        assert p["label_inside"] and all(_inside(poly, dbg["size"]) for poly in dbg["label_polys"])
+        if dbg["hand"] is not None:
+            hands += 1
+            assert not (dbg["hand"] & dbg["protected"]).any()
+        if r.merchant is None:
+            assert p["merchant_visible"] is None
+        elif p["merchant_visible"]:
+            assert all(_inside(poly, dbg["size"]) for poly in dbg["merchant_all"])
+        else:
+            cut += 1
+            assert all(y < 0 for poly in dbg["merchant_all"] for _, y in poly)  # wholly above the frame
+    assert hands >= 8 and cut >= 1
+
+
+@needs_fonts
+def test_photo_is_seeded_and_needs_boxes():
+    import numpy as np
+
+    from aitra.data.receipts.noise import degrade
+
+    _, img, boxes = _render_toy(3)
+    a, pa = degrade(img, np.random.default_rng(9), "photo", boxes)
+    b, pb = degrade(img, np.random.default_rng(9), "photo", boxes)
+    assert pa == pb and a.tobytes() == b.tobytes() and json.dumps(pa)  # params are JSON-ready
+    c, pc = degrade(img, np.random.default_rng(9), "mixed_photo", boxes)
+    assert pc["mixed"] and pc["level"] in ("light", "heavy", "photo")
+    with pytest.raises(ValueError):
+        degrade(img, np.random.default_rng(9), "photo")
+
+
+@needs_fonts
+def test_photo_samples_keep_their_labels():
+    """make_sample with photo noise: the label is the sampled receipt; only a cut-off merchant becomes null."""
+    from aitra.data.receipts.generate import sample_seed
+
+    cat, labels = toy_catalog(), load_field_labels()
+    for i in range(12):
+        receipt, photo, meta = make_sample(i, 5, cat, labels, FONTS, "photo")
+        expected, _ = sample_receipt(random.Random(sample_seed(5, i)), cat, labels, FONTS)
+        if meta["noise"]["merchant_visible"] is False:
+            expected = expected.model_copy(update={"merchant": None})
+        assert receipt == expected
+        assert arithmetic_errors(receipt) == []
+        assert "text_boxes" not in meta["render"]
+
+
+V1_DIR = Path("D:/AiTraData/synthetic/receipts/v1")
+
+
+@needs_menu
+@needs_fonts
+@pytest.mark.skipif(not (V1_DIR / "meta.jsonl").exists(), reason="v1 set not on this machine")
+def test_v1_set_still_reproducible(tmp_path: Path):
+    generate(tmp_path, n=3, seed=20261208, noise="mixed", dev_fraction=0.07, version="v1")
+    for i in range(3):
+        sid = f"syn-v1-20261208-{i:06d}"
+        assert (tmp_path / "images" / f"{sid}.jpg").read_bytes() == (V1_DIR / "images" / f"{sid}.jpg").read_bytes()
+        assert (tmp_path / "labels" / f"{sid}.json").read_bytes() == (V1_DIR / "labels" / f"{sid}.json").read_bytes()
+
+
+@needs_menu
+@needs_fonts
+def test_generate_photo_parallel_matches_serial(tmp_path: Path):
+    from aitra.data.receipts.sheet import contact_sheet
+
+    m1 = generate(tmp_path / "a", n=6, seed=4, noise="mixed_photo", workers=1)
+    m2 = generate(tmp_path / "b", n=6, seed=4, noise="mixed_photo", workers=2)
+    assert check_dir(tmp_path / "a") == [] and m1["counts"] == m2["counts"]
+    for p in (tmp_path / "a" / "images").glob("*.jpg"):
+        assert p.read_bytes() == (tmp_path / "b" / "images" / p.name).read_bytes()
+    assert (tmp_path / "a" / "meta.jsonl").read_bytes() == (tmp_path / "b" / "meta.jsonl").read_bytes()
+    sheets = contact_sheet(tmp_path / "a", n=5, per_sheet=4)
+    assert len(sheets) == 2 and all(s.exists() for s in sheets)

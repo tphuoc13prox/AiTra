@@ -105,6 +105,7 @@ class _Row:
     segs: list[_Seg]
     scale: float = 1.0
     rule: str | None = None  # separator character filling the width
+    kind: str = "other"  # label: priced lines and totals; merchant; other (title, date, footer, rules)
 
 
 class _Pen:
@@ -177,23 +178,24 @@ def _layout_rows(r: Receipt, L: Layout, pen: _Pen) -> tuple[list[_Row], dict]:
     usable = pen.right - pen.margin
     gap = pen.length("  ")
 
-    def centered(text: str, bold=False, scale=1.0):
+    def centered(text: str, bold=False, scale=1.0, kind="other"):
         for line in pen.wrap(text, usable, bold, scale):
-            rows.append(_Row([_Seg(line, center, "m", bold)], scale))
+            rows.append(_Row([_Seg(line, center, "m", bold)], scale, kind=kind))
 
     def rule():
         rows.append(_Row([], rule=L.separator))
 
-    def pair(label: str, value: str, bold=False, scale=1.0):
+    def pair(label: str, value: str, bold=False, scale=1.0, kind="label"):
         if pen.length(label, bold, scale) + pen.length(value, bold, scale) + gap > usable:
-            rows.append(_Row([_Seg(label, pen.margin, "l", bold)], scale))
-            rows.append(_Row([_Seg(value, pen.right, "r", bold)], scale))
+            rows.append(_Row([_Seg(label, pen.margin, "l", bold)], scale, kind=kind))
+            rows.append(_Row([_Seg(value, pen.right, "r", bold)], scale, kind=kind))
         else:
-            rows.append(_Row([_Seg(label, pen.margin, "l", bold), _Seg(value, pen.right, "r", bold)], scale))
+            rows.append(_Row([_Seg(label, pen.margin, "l", bold), _Seg(value, pen.right, "r", bold)], scale,
+                             kind=kind))
 
     # Header
     if r.merchant:
-        centered(r.merchant, bold=True, scale=1.3)
+        centered(r.merchant, bold=True, scale=1.3, kind="merchant")
     if L.title:
         centered(L.title, bold=True, scale=1.1)
     rows.append(_Row([_Seg(L.date_line, pen.margin, "l")]))
@@ -241,13 +243,13 @@ def _layout_rows(r: Receipt, L: Layout, pen: _Pen) -> tuple[list[_Row], dict]:
             if it.unit_price is not None:
                 segs.append(_Seg(money(it.unit_price), unit_x, "r"))
             segs.append(_Seg(money(it.amount), amount_x, "r"))
-            rows.append(_Row(segs))
-            rows.extend(_Row([_Seg(line, pen.margin, "l")]) for line in lines[1:])
+            rows.append(_Row(segs, kind="label"))
+            rows.extend(_Row([_Seg(line, pen.margin, "l")], kind="label") for line in lines[1:])
         else:
             for line in pen.wrap(it.name, usable):
-                rows.append(_Row([_Seg(line, pen.margin, "l")]))
+                rows.append(_Row([_Seg(line, pen.margin, "l")], kind="label"))
             left = f"{q} x {money(it.unit_price)}" if it.unit_price is not None else f"x{q}"
-            rows.append(_Row([_Seg(left, indent, "l"), _Seg(money(it.amount), amount_x, "r")]))
+            rows.append(_Row([_Seg(left, indent, "l"), _Seg(money(it.amount), amount_x, "r")], kind="label"))
     rule()
 
     # Totals
@@ -262,7 +264,7 @@ def _layout_rows(r: Receipt, L: Layout, pen: _Pen) -> tuple[list[_Row], dict]:
         pair(f"{lab['vat']} {L.vat_rate}%", money(r.vat) + cur)
     pair(lab["total"], money(r.total) + cur, bold=True, scale=1.15)
     if L.vat_mode in ("included", "included_noline"):
-        centered(f"({lab['vat_included_note']})")
+        centered(f"({lab['vat_included_note']})", kind="label")
     if L.vat_mode == "included":
         pair(f"{lab['vat']} {L.vat_rate}%", money(r.vat))
     if L.footer:
@@ -272,7 +274,11 @@ def _layout_rows(r: Receipt, L: Layout, pen: _Pen) -> tuple[list[_Row], dict]:
 
 
 def render_receipt(r: Receipt, layout: Layout, ink: int = 25, paper: int = 250) -> tuple[Image.Image, dict]:
-    """Clean grayscale render of the receipt; returns the image and layout facts for the metadata."""
+    """Clean grayscale render of the receipt; returns the image and layout facts for the metadata.
+
+    ``info["text_boxes"]`` maps "label" (priced lines and totals) and "merchant" to pixel boxes
+    [x0, y0, x1, y1] of the text drawn for them; photo transforms use it to keep those visible.
+    """
     pen = _Pen(layout)
     rows, info = _layout_rows(r, layout, pen)
     line_gap = round(layout.font_px * 0.35)
@@ -285,7 +291,12 @@ def render_receipt(r: Receipt, layout: Layout, ink: int = 25, paper: int = 250) 
     img = Image.new("L", (pen.width, height), paper)
     draw = ImageDraw.Draw(img)
     y = top
+    boxes: dict[str, list[list[float]]] = {"label": [], "merchant": []}
     for row in rows:
+        if row.kind in boxes and row.segs:
+            fpx = layout.font_px * row.scale
+            for x0, x1 in row_extents(row, pen):  # generous vertically: diacritics and descenders
+                boxes[row.kind].append([x0 - 1, y - 0.35 * fpx, x1 + 1, y + 1.3 * fpx])
         if row.rule:
             f, _ = pen.font()
             n = max(1, int((pen.right - pen.margin) / max(1.0, f.getlength(row.rule))))
@@ -295,5 +306,5 @@ def render_receipt(r: Receipt, layout: Layout, ink: int = 25, paper: int = 250) 
             draw.text((seg.x, y), seg.text, font=f, fill=ink, anchor=seg.anchor + "a",
                       stroke_width=1 if fake_bold else 0, stroke_fill=ink)
         y += row_h(row)
-    info.update(width=pen.width, height=height, rows=len(rows))
+    info.update(width=pen.width, height=height, rows=len(rows), text_boxes=boxes)
     return img, info
