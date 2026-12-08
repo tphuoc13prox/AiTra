@@ -20,7 +20,7 @@ RECORD = {
     "sentence": "An với Bình chia lẩu, bia An 2 Bình 1",
     "split": {"people": ["An", "Bình"], "assignments": [
         {"item": 1, "people": ["An", "Bình"], "weights": [2, 1]}], "default_people": None, "treats": []},
-    "source": "web", "venue": "eatery", "source_url": "https://example.test/pin/1",
+    "source": "web", "source_url": "https://example.test/pin/1",
 }
 
 
@@ -36,11 +36,9 @@ def test_check_record_ok_and_warnings():
 
 
 def test_check_record_warns_on_missing_source():
-    r = {k: v for k, v in RECORD.items() if k not in ("source", "venue")}
+    r = {k: v for k, v in RECORD.items() if k != "source"}
     assert any("no source" in w for w in server.check_record(r, receipt_only=False)[2])
     assert not any("source" in w for w in server.check_record(r, receipt_only=True)[2])
-    r["source"] = "web"
-    assert any("venue" in w for w in server.check_record(r, receipt_only=False)[2])
     r["source"] = "own"
     rec, errors, warnings = server.check_record(r, receipt_only=False)
     assert rec.source == "own" and warnings == []

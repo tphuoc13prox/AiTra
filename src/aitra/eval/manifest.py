@@ -10,7 +10,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from aitra.eval.labels import IMAGE_EXTS, SOURCES, VENUES
+from aitra.eval.labels import IMAGE_EXTS, SOURCES
 
 MANIFEST_FORMAT = "aitra-test-manifest/1"
 
@@ -56,7 +56,6 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
                    if e["path"].startswith("labels/") and e["path"].endswith(".json")}
     excluded, ids, unreadable = [], [], []
     sources: dict[str, str | None] = {}
-    venues: dict[str, str | None] = {}
     for stem in sorted(image_stems & set(label_paths)):
         try:
             rec = json.loads(label_paths[stem].read_text(encoding="utf-8"))
@@ -64,7 +63,6 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
             unreadable.append(stem)
             continue
         sources[stem] = rec.get("source") if rec.get("source") in SOURCES else None
-        venues[stem] = rec.get("venue") if rec.get("venue") in VENUES else None
         (excluded if rec.get("exclude") else ids).append(stem)
     for e in files:
         if e["path"].startswith("images/") and sources.get(Path(e["path"]).stem):
@@ -76,7 +74,6 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
         if e["path"].startswith("images/") and Path(e["path"]).suffix.lower() in IMAGE_EXTS:
             duplicates += e["sha256"] in seen_sha
             seen_sha.add(e["sha256"])
-    web = [i for i in ids if sources[i] == "web"]
 
     sentence_rows = 0  # Gate 3 TSV: data rows (header and blank lines not counted); content not read
     for e in files:
@@ -101,15 +98,12 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
             "unreadable_labels": len(unreadable),
             "sentence_rows": sentence_rows,
             "scored_own": sum(sources[i] == "own" for i in ids),
-            "scored_web": len(web),
+            "scored_web": sum(sources[i] == "web" for i in ids),
             "scored_source_missing": sum(sources[i] is None for i in ids),
-            "scored_web_grocery": sum(venues[i] == "grocery" for i in web),
-            "scored_web_venue_missing": sum(venues[i] is None for i in web),
             "duplicate_images": duplicates,
         },
         "ids": ids,
         "sources": {i: sources[i] for i in ids},  # source per scored id: no URLs, no names
-        "venues": {i: venues[i] for i in ids},
         "excluded": excluded,
         "unreadable_labels": unreadable,
         "list_sha256": _list_digest(files),

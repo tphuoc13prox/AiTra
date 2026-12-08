@@ -13,7 +13,6 @@ from aitra.schema import Receipt, SplitInstruction
 LABEL_FORMAT = "aitra-label/1"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 SOURCES = ("own", "web")  # ADR-0003 amendment 2026-12-08: Phuoc's photos / Pinterest
-VENUES = ("eatery", "grocery")
 
 
 class LabelRecord(BaseModel):
@@ -27,8 +26,6 @@ class LabelRecord(BaseModel):
     split: SplitInstruction | None = None
     source: Literal["own", "web"] | None = Field(
         None, description="own = photographed by Phuoc; web = downloaded from Pinterest (ADR-0003 1a).")
-    venue: Literal["eatery", "grocery"] | None = Field(
-        None, description="eatery = restaurant/cafe/quan; grocery = grocery or convenience store.")
     source_url: str = Field("", description="Private: pin URL. Stays in the label file under real/, "
                                             "never copied into manifests or results.")
     exclude: bool = False

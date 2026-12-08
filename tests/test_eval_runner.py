@@ -25,7 +25,7 @@ def _source(i):
     return "own" if i % 4 == 0 else "web"
 
 
-def make_real(root: Path, n=12, source=_source, venue=lambda i: "eatery"):
+def make_real(root: Path, n=12, source=_source):
     (root / "images").mkdir(parents=True)
     (root / "labels").mkdir()
     for i in range(n):
@@ -34,7 +34,7 @@ def make_real(root: Path, n=12, source=_source, venue=lambda i: "eatery"):
         split = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A"])])
         src = source(i)
         rec = LabelRecord(image=f"{stem}.jpg", receipt=_receipt(i), sentence="A ăn món 1", split=split,
-                          exclude=(i == n - 1), source=src, venue=venue(i) if src else None,
+                          exclude=(i == n - 1), source=src,
                           source_url="https://example.test/pin/%d" % i if src == "web" else "")
         (root / "labels" / f"{stem}.json").write_text(rec.model_dump_json(), encoding="utf-8")
     return [f"20261207-{i:02d}" for i in range(n - 1)]
@@ -75,18 +75,13 @@ def test_manifest_records_source_without_urls(tmp_path):
     assert any("list_sha256" in p for p in verify_manifest(m))  # a hand-edited source is detected
 
 
-def test_hash_script_blocks_missing_source_grocery_cap_and_duplicates(tmp_path, capsys):
+def test_hash_script_blocks_missing_source_and_duplicates(tmp_path, capsys):
     import hash_test_set
     out = tmp_path / "m.json"
     real = tmp_path / "r1"
     make_real(real, n=4, source=lambda i: None if i == 1 else "web")
     assert hash_test_set.main(["--root", str(real), "--batch", "A", "--out", str(out)]) == 2
     assert not out.exists() and "no source" in capsys.readouterr().out
-
-    real = tmp_path / "r2"
-    make_real(real, n=6, source=lambda i: "web", venue=lambda i: "grocery" if i < 2 else "eatery")
-    assert hash_test_set.main(["--root", str(real), "--batch", "A", "--out", str(out)]) == 2
-    assert "grocery-cap" in capsys.readouterr().out  # 2 of 5 > 20%
 
     real = tmp_path / "r3"
     make_real(real, n=6, source=lambda i: "web")

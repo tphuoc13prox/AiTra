@@ -24,7 +24,6 @@ MANIFEST_DIR = RESULTS_DIR / "test-set"
 SMALL_SET = 30
 SMALL_SENTENCES = 100
 DESCRIPTIVE_MIN_N = 10  # a source with fewer scored receipts is descriptive only (ADR-0003 1a)
-GROCERY_CAP = 0.20  # share of scored web receipts from grocery/convenience stores (ADR-0003 1a)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -99,11 +98,6 @@ def blocking_problems(c: dict, labels: bool) -> list[str]:
                    "batch): keep one, move the others out of real/")
     if labels and c["scored_source_missing"]:
         out.append(f"{c['scored_source_missing']} scored receipts have no source (own/web): set it in the labeler")
-    if labels and c["scored_web_venue_missing"]:
-        out.append(f"{c['scored_web_venue_missing']} web receipts have no venue (eatery/grocery): set it in the labeler")
-    if labels and c["scored_web"] and c["scored_web_grocery"] > GROCERY_CAP * c["scored_web"]:
-        out.append(f"{c['scored_web_grocery']}/{c['scored_web']} web receipts are grocery/convenience (cap "
-                   f"{GROCERY_CAP:.0%}): exclude the last-collected ones with reason 'grocery-cap'")
     return out
 
 
