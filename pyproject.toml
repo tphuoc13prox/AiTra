@@ -38,6 +38,8 @@ app = [
 ]
 eval = [
     "numpy==2.4.6",  # bootstrap; already in the env (torch dependency)
+    # S1 OCR+regex reader baseline (approved by coordinator 2026-12-08; no existing versions changed)
+    "easyocr==1.7.2",
 ]
 dev = ["pytest>=8", "hypothesis>=6.170.32", "httpx==0.29.0"]
 
