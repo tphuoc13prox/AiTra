@@ -18,7 +18,7 @@ Gold formats
   reader : folder of aitra-label/1 files, or JSONL lines {"id", "receipt"}
   parser : folder of aitra-label/1 files (quantities from the receipt), JSONL lines
            {"id", "split", "quantities" | "items" | "n_items"}, or the Gate 3 TSV
-           (id, items, sentence, label; ADR-0003 amendment 2026-12-07, quantities unknown)
+           (id, items, sentence, label; quantity from an "xN" suffix, else unknown)
   e2e    : folder of aitra-label/1 files (gold amounts = aitra.calc.split(receipt, split) with the
            default rounding policy, ADR-0003 section 7), or folder/JSONL of
            {"id", "amounts": {person: vnd}} or SplitResult-like {"shares": [...]}
@@ -207,12 +207,41 @@ def load_gold(component: str, path: Path, ids: list[str] | None,
 
 
 def load_sentences_tsv(path: Path) -> dict[str, Any]:
-    """Gate 3 sentences: S3's TSV loader and label format (one parser of that format, not two)."""
+    """Gate 3 sentences: S3's TSV loader and label format (one parser of that format, not two).
+
+    Quantities (ADR-0003 amendment 2026-12-08): a line written with an ``xN`` suffix
+    ("Bia Tiger x5") has quantity N; a line without a suffix has an unknown quantity (None), so
+    units on it are read as weights. The parser under test gets the same lines (S3's
+    ``format_input`` shows ``x5``), and gold and prediction are resolved with the same quantities.
+    """
     try:
-        from aitra.data.splits.labeled_tsv import load_labeled_tsv
+        from aitra.data.splits.labeled_tsv import load_labeled_tsv, parse_item
     except ImportError as e:  # S3's branch not merged yet
         raise SystemExit("reading the Gate 3 TSV needs aitra.data.splits.labeled_tsv (S3)") from e
-    return {r.id: (r.label, [None] * len(r.items)) for r in load_labeled_tsv(path)}
+    written = _tsv_quantity_written(path, parse_item)
+    out = {}
+    for r in load_labeled_tsv(path):
+        flags = written.get(r.id)
+        if flags is None or len(flags) != len(r.quantities):
+            raise SystemExit(f"gold {r.id}: could not match the items column to S3's loader")
+        out[r.id] = (r.label, [q if w else None for q, w in zip(r.quantities, flags)])
+    return out
+
+
+def _tsv_quantity_written(path: Path, parse_item: Callable[[str], tuple[str, float]]) -> dict[str, list[bool]]:
+    """id -> for each item cell, whether it ends with an xN suffix (S3's ``parse_item`` strips one)."""
+    import csv
+
+    out: dict[str, list[bool]] = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as f:
+        rows = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
+        next(rows, None)  # header (S3's loader checks it)
+        for row in rows:
+            if len(row) < 2 or not any(c.strip() for c in row):
+                continue
+            cells = [c.strip() for c in row[1].split("|") if c.strip()]
+            out[row[0].strip()] = [parse_item(c)[0] != c for c in cells]
+    return out
 
 
 def _check_parser_gold(gold: dict[str, Any]) -> dict[str, Any]:

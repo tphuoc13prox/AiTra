@@ -321,3 +321,41 @@ def test_runner_parser_tsv_and_sentence_batch(tmp_path, capsys):
                 "--who", "S3+S5", "--manifest", str(man), "--out", str(tmp_path / "g3.json"), "--B", "500"],
                look_log=tmp_path / "l.csv", real_dir=real)
     assert res["n_units"] == 2 and res["systems"]["m"]["exact_match"]["value"] == 0.5
+
+
+def test_gate3_tsv_quantities_from_xn_suffix(tmp_path):
+    pytest.importorskip("aitra.data.splits.labeled_tsv")
+    from aitra.eval.metrics import canonical_split
+    from aitra.eval.run import load_sentences_tsv
+
+    tsv = tmp_path / "sent.tsv"
+    rows = [["id", "items", "sentence", "label"],
+            ["q1", "Bia Tiger x5 | Mực nướng", "Phước 2 bia, còn lại chia đều", "1=Phước:2; nguoi=Phước,Nam"],
+            ["q2", "Phở bò | Trà đá", "Phước 2 phở", "1=Phước:2; nguoi=Phước,Nam"]]
+    tsv.write_text("".join("\t".join(r) + "\n" for r in rows), encoding="utf-8")
+    gold = load_sentences_tsv(tsv)
+    assert gold["q1"][1] == [5.0, None] and gold["q2"][1] == [None, None]
+
+    people = ["Phước", "Nam"]
+    units2 = SplitInstruction(people=people, assignments=[Assignment(item=0, people=["Phước"], units=[2])])
+    whole = SplitInstruction(people=people, assignments=[Assignment(item=0, people=["Phước"])])
+    # x5 line: Phước 2 of 5 and the other 3 shared by everyone (0.4 + 0.3 vs 0.3), not the whole line
+    split, q = gold["q1"]
+    assert canonical_split(split, q) == canonical_split(units2, q) != canonical_split(whole, q)
+    two_fifths = SplitInstruction(people=people, assignments=[Assignment(item=0, people=["Phước", "Nam"],
+                                                                         weights=[0.7, 0.3])])
+    assert canonical_split(split, q) == canonical_split(two_fifths, q)
+    # no suffix: quantity unknown, units read as weights, so Phước pays the whole line
+    split, q = gold["q2"]
+    assert canonical_split(split, q) == canonical_split(units2, q) == canonical_split(whole, q)
+
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    for folder, q1_pred in ((good, units2), (bad, whole)):
+        folder.mkdir()
+        (folder / "q1.json").write_text(q1_pred.model_dump_json(), encoding="utf-8")
+        (folder / "q2.json").write_text(units2.model_dump_json(), encoding="utf-8")
+    res = main(["parser", "--name", "g3q", "--gold", str(tsv), "--system", f"good={good}", "--baseline",
+                f"bad={bad}", "--out", str(tmp_path / "r.json"), "--B", "200"],
+               look_log=tmp_path / "l.csv", real_dir=tmp_path / "no")
+    assert res["systems"]["good"]["exact_match"]["value"] == 1.0
+    assert res["systems"]["bad"]["exact_match"]["value"] == 0.5
