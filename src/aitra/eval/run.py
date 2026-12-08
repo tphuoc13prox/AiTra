@@ -19,7 +19,9 @@ Gold formats
   parser : folder of aitra-label/1 files (quantities from the receipt), JSONL lines
            {"id", "split", "quantities" | "items" | "n_items"}, or the Gate 3 TSV
            (id, items, sentence, label; ADR-0003 amendment 2026-12-07, quantities unknown)
-  e2e    : folder or JSONL of {"id", "amounts": {person: vnd}} or SplitResult-like {"shares": [...]}
+  e2e    : folder of aitra-label/1 files (gold amounts = aitra.calc.split(receipt, split) with the
+           default rounding policy, ADR-0003 section 7), or folder/JSONL of
+           {"id", "amounts": {person: vnd}} or SplitResult-like {"shares": [...]}
 Prediction formats: folder of <id>.json or JSONL lines {"id", ...}; a missing or invalid
 prediction counts as a failure. e2e predictions may carry "latency_s".
 
@@ -31,7 +33,9 @@ The pass rule is decided on all units pooled; a source with fewer than 10 units 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -110,13 +114,45 @@ def _metric_defs(component: str) -> tuple[str, list[MetricDef]]:
 # --------------------------------------------------------------------------------------------
 
 
+def calculator_info() -> dict[str, str]:
+    """Which calculator and rounding policy produced e2e gold amounts (recorded in provenance)."""
+    import aitra.calc as calc
+
+    calc_file = Path(calc.__file__)
+    try:
+        last = subprocess.run(["git", "log", "-1", "--format=%H", "--", calc_file.name],
+                              cwd=calc_file.parent, capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        last = ""
+    return {"calculator": "aitra.calc.split", "rounding": calc.DEFAULT_ROUNDING,
+            "calc_last_commit": last, "calc_sha256": hashlib.sha256(calc_file.read_bytes()).hexdigest()}
+
+
+def gold_amounts(i: str, lab: LabelRecord) -> dict[str, int]:
+    """e2e gold for one label: the calculator's default policy on the gold receipt and split."""
+    from aitra.calc import split
+
+    if lab.receipt is None or lab.split is None:
+        raise SystemExit(f"gold {i}: label has no receipt or split")
+    try:
+        result = split(lab.receipt, lab.split)
+    except ValueError as e:  # SplitError included: a labeling error, stop the run
+        raise SystemExit(f"gold {i}: the calculator rejects the label: {e}") from e
+    amounts = parse_amounts(result.model_dump())
+    assert amounts is not None
+    return amounts
+
+
 def load_gold(component: str, path: Path, ids: list[str] | None,
-              sources: dict[str, str | None] | None = None) -> dict[str, Any]:
+              sources: dict[str, str | None] | None = None, meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """id -> gold object: Receipt (reader), (SplitInstruction, quantities) (parser), amounts (e2e).
 
     If ``sources`` is a dict, it is filled with id -> source (own/web) where the gold carries one.
+    If ``meta`` is a dict and e2e gold is computed from labels, ``meta["e2e_gold"]`` gets the
+    calculator info.
     """
     sources = {} if sources is None else sources
+    meta = {} if meta is None else meta
     if component == "parser" and Path(path).suffix.lower() == ".tsv":
         out = load_sentences_tsv(path)
         if ids is not None:
@@ -130,12 +166,15 @@ def load_gold(component: str, path: Path, ids: list[str] | None,
         raw = {i: raw[i] for i in ids}
     out: dict[str, Any] = {}
     for i, rec in raw.items():
-        if component in ("reader", "parser") and isinstance(rec, dict) and "label_format" in rec:
+        if isinstance(rec, dict) and "label_format" in rec:
             lab = LabelRecord.model_validate(rec)
             if lab.exclude:
                 continue
             sources[i] = lab.source
-            if component == "reader":
+            if component == "e2e":
+                out[i] = gold_amounts(i, lab)
+                meta.setdefault("e2e_gold", calculator_info())
+            elif component == "reader":
                 if lab.receipt is None:
                     raise SystemExit(f"gold {i}: label has no receipt")
                 out[i] = lab.receipt
@@ -358,7 +397,8 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
                  log_path=look_log)
 
     gold_sources: dict[str, str | None] = {}
-    gold = load_gold(args.component, args.gold, ids, gold_sources)
+    gold_meta: dict[str, Any] = {}
+    gold = load_gold(args.component, args.gold, ids, gold_sources, gold_meta)
     sources = [manifest_sources.get(i) or gold_sources.get(i) for i in gold]
     primary, _ = _metric_defs(args.component)
     scored = {sys_name: score_system(args.component, gold, sys_path)}
@@ -394,6 +434,7 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
         result["gains"][f"{sys_name} - {name}"] = g
         result["pass_rule_met"][name] = g[primary]["ci_low"] > 0
     config = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
+    config.update(gold_meta)  # e2e: calculator, rounding policy and calc commit (ADR-0003 section 7)
     result["provenance"] = provenance(config, args.seed)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

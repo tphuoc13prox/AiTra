@@ -10,7 +10,7 @@ from aitra.eval.labels import LabelRecord
 from aitra.eval.looklog import read_looks
 from aitra.eval.manifest import build_manifest, verify_manifest
 from aitra.eval.run import main
-from aitra.schema import Assignment, LineItem, Receipt, SplitInstruction
+from aitra.schema import Assignment, LineItem, Receipt, SplitInstruction, Treat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -104,10 +104,15 @@ def test_hash_script_batches(tmp_path, capsys):
     assert hash_test_set.main(["--root", str(real), "--batch", "A", "--out", str(out_a)]) == 1  # no overwrite
     (real / "images" / "late-01.jpg").write_bytes(b"late")
     out_b = tmp_path / "manifest-B.json"
-    assert hash_test_set.main(["--root", str(real), "--batch", "B", "--out", str(out_b),
-                               "--exclude-manifest", str(out_a)]) == 0
+    args_b = ["--root", str(real), "--batch", "B", "--out", str(out_b), "--exclude-manifest", str(out_a)]
+    assert hash_test_set.main(args_b) == 2 and not out_b.exists()  # image without a label
+    assert "no label" in capsys.readouterr().out
+    rec = LabelRecord(image="late-01.jpg", exclude=True, exclude_reason="unreadable")
+    (real / "labels" / "late-01.json").write_text(rec.model_dump_json(), encoding="utf-8")
+    assert hash_test_set.main(args_b) == 0  # an excluded label is enough
     b = json.loads(out_b.read_text(encoding="utf-8"))
-    assert [e["path"] for e in b["files"]] == ["images/late-01.jpg"]
+    assert [e["path"] for e in b["files"]] == ["images/late-01.jpg", "labels/late-01.json"]
+    assert b["excluded"] == ["late-01"] and b["ids"] == []
     assert hash_test_set.main(["--verify", str(out_a)]) == 0
 
 
@@ -223,6 +228,76 @@ def test_runner_parser_and_e2e(tmp_path):
     assert own["bills_all_within_1000"]["value"] == 1.0 and web["bills_all_within_1000"]["value"] == 0.0
     assert own["mean_abs_err_per_person_vnd"]["value"] == pytest.approx(250)  # errors 0, 0, 1000, 0
     assert web["latency_median_s"]["value"] == pytest.approx(7.5)
+
+
+def test_hash_script_blocks_unpaired_and_unreadable_labels(tmp_path, capsys):
+    import hash_test_set
+    real = tmp_path / "real"
+    ids = make_real(real, n=5)
+    out = tmp_path / "m.json"
+    args = ["--root", str(real), "--batch", "A", "--out", str(out)]
+    (real / "labels" / "orphan.json").write_text("{}", encoding="utf-8")
+    assert hash_test_set.main(args) == 2 and "no image" in capsys.readouterr().out
+    (real / "labels" / "orphan.json").unlink()
+    (real / "labels" / f"{ids[0]}.json").write_text("{not json", encoding="utf-8")
+    assert hash_test_set.main(args) == 2 and "not valid JSON" in capsys.readouterr().out
+    assert not out.exists()
+
+
+def _e2e_labels(folder: Path):
+    """Three labels: a treat with units, an excluded one, and a plain equal split."""
+    folder.mkdir(parents=True)
+    r = Receipt(items=[LineItem(name="Lẩu", amount=300000),
+                       LineItem(name="Bia", quantity=4, unit_price=20000, amount=80000),
+                       LineItem(name="Trà đá", quantity=2, amount=10000)], total=390000)
+    # Bia by units An 3 / Bình 1; the rest equally; An pays Bình's Trà đá:
+    # An 100000 + 60000 + 2 * 3333.33 = 166666.67, Bình 120000, Chi 103333.33
+    # largest remainder to 1,000 with target 390,000 -> 167000 / 120000 / 103000
+    s1 = SplitInstruction(people=["An", "Bình", "Chi"],
+                          assignments=[Assignment(item=1, people=["An", "Bình"], units=[3, 1])],
+                          treats=[Treat(payer="An", covers=["Bình"], items=[2])])
+    r2 = Receipt(items=[LineItem(name="Cơm", amount=100000)], total=100000)
+    s3 = SplitInstruction(people=["An", "Bình", "Chi"])  # 33333.33 each -> 34000 / 33000 / 33000
+    recs = {"r0": LabelRecord(image="r0.jpg", receipt=r, sentence="...", split=s1, source="web"),
+            "r1": LabelRecord(image="r1.jpg", exclude=True, exclude_reason="not a bill", source="web"),
+            "r2": LabelRecord(image="r2.jpg", receipt=r2, sentence="...", split=s3, source="own")}
+    for k, rec in recs.items():
+        (folder / f"{k}.json").write_text(rec.model_dump_json(), encoding="utf-8")
+
+
+def test_runner_e2e_gold_from_labels(tmp_path):
+    _e2e_labels(tmp_path / "labels")
+    pred = tmp_path / "pred.jsonl"
+    rows = [{"id": "r0", "amounts": {"An": 167000, "bình": 120000, "Chi": 103000}, "latency_s": 3.0},
+            {"id": "r2", "shares": [{"person": "An", "amount": 33000}, {"person": "Bình", "amount": 34000},
+                                    {"person": "Chi", "amount": 33000}], "latency_s": 4.0}]
+    pred.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+    out = tmp_path / "e.json"
+    res = main(["e2e", "--name", "e", "--gold", str(tmp_path / "labels"), "--system", f"pipe={pred}",
+                "--out", str(out), "--B", "200"], look_log=tmp_path / "l.csv", real_dir=tmp_path / "no")
+    assert res["n_units"] == 2 and res["per_unit"]["ids"] == ["r0", "r2"]  # excluded r1 skipped
+    m = res["systems"]["pipe"]
+    assert m["bills_all_within_1000"]["value"] == 1.0  # r2: 1,000 off for An and Bình, still within
+    assert m["persons_within_1000"]["value"] == 1.0
+    assert m["mean_abs_err_per_person_vnd"]["value"] == pytest.approx(2000 / 6)
+    assert res["per_unit"]["source"] == ["web", "own"]
+    gold_info = json.loads(out.read_text(encoding="utf-8"))["provenance"]["config"]["e2e_gold"]
+    assert gold_info["calculator"] == "aitra.calc.split" and gold_info["rounding"] == "largest_remainder"
+    assert len(gold_info["calc_sha256"]) == 64
+
+
+def test_runner_e2e_gold_label_the_calculator_rejects(tmp_path):
+    folder = tmp_path / "labels"
+    folder.mkdir()
+    r = Receipt(items=[LineItem(name="Bia", quantity=2, amount=40000)], total=40000)
+    s = SplitInstruction(people=["An", "Bình"], assignments=[Assignment(item=0, people=["An"], units=[3])])
+    (folder / "x.json").write_text(LabelRecord(image="x.jpg", receipt=r, sentence="...", split=s).model_dump_json(),
+                                   encoding="utf-8")
+    pred = tmp_path / "p"
+    pred.mkdir()
+    with pytest.raises(SystemExit, match="gold x"):
+        main(["e2e", "--name", "e", "--gold", str(folder), "--system", f"pipe={pred}", "--out",
+              str(tmp_path / "e.json"), "--B", "50"], look_log=tmp_path / "l.csv", real_dir=tmp_path / "no")
 
 
 def test_runner_parser_tsv_and_sentence_batch(tmp_path, capsys):

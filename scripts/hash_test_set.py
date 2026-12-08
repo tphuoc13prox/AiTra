@@ -79,8 +79,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"WARNING: only {c['scored']} scored receipts (< {SMALL_SET}): flag the small-test-set risk")
     if "sentences" in args.subdirs and c["sentence_rows"] < SMALL_SENTENCES:
         print(f"WARNING: only {c['sentence_rows']} test sentences (< {SMALL_SENTENCES}): tell the coordinator")
-    if c["images_without_label"] or c["labels_without_image"] or c["unreadable_labels"]:
-        print("WARNING: some images/labels are unpaired or unreadable; fix before committing the manifest")
     if "labels" in args.subdirs:
         for src in ("own", "web"):
             n = c[f"scored_{src}"]
@@ -96,6 +94,13 @@ def blocking_problems(c: dict, labels: bool) -> list[str]:
     if c["duplicate_images"]:
         out.append(f"{c['duplicate_images']} images are byte-identical to another image (this or an earlier "
                    "batch): keep one, move the others out of real/")
+    if labels and c["images_without_label"]:
+        out.append(f"{c['images_without_label']} images have no label: label them, mark an unusable photo "
+                   "'exclude' in the labeler, or move it out of real/")
+    if labels and c["labels_without_image"]:
+        out.append(f"{c['labels_without_image']} labels have no image: remove them or restore the image")
+    if labels and c["unreadable_labels"]:
+        out.append(f"{c['unreadable_labels']} label files are not valid JSON: open them in the labeler and save again")
     if labels and c["scored_source_missing"]:
         out.append(f"{c['scored_source_missing']} scored receipts have no source (own/web): set it in the labeler")
     return out
