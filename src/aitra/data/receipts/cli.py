@@ -9,7 +9,7 @@ import sys
 from aitra.paths import SYNTHETIC_DIR
 
 from .catalog import DEFAULT_MENU_DIR
-from .generate import GENERATOR_VERSION, check_dir, generate
+from .generate import DEFAULT_DEV_FRACTION, GENERATOR_VERSION, check_dir, generate
 from .noise import NOISE_LEVELS
 
 
@@ -24,14 +24,16 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--out", default=str(SYNTHETIC_DIR / "receipts" / GENERATOR_VERSION))
     g.add_argument("--menu-dir", default=str(DEFAULT_MENU_DIR))
     g.add_argument("--noise", choices=NOISE_LEVELS, default="light")
+    g.add_argument("--dev-fraction", type=float, default=DEFAULT_DEV_FRACTION)
 
     c = sub.add_parser("check", help="validate labels and arithmetic of a generated directory")
     c.add_argument("dir")
 
     args = p.parse_args(argv)
     if args.cmd == "generate":
-        m = generate(args.out, args.n, args.seed, args.menu_dir, args.noise, args.start)
-        print(json.dumps({"out": args.out, "count": m["count"], "counts": m["counts"]}, ensure_ascii=False, indent=2))
+        m = generate(args.out, args.n, args.seed, args.menu_dir, args.noise, args.start, args.dev_fraction)
+        print(json.dumps({"out": args.out, "count": m["count"], "splits": m["splits"], "counts": m["counts"]},
+                         ensure_ascii=False, indent=2))
         problems = check_dir(args.out)
     else:
         problems = check_dir(args.dir)

@@ -109,6 +109,70 @@ def test_rendered_rows_do_not_overlap():
     assert headers > 50  # the header row is still printed most of the time
 
 
+def test_perspective_coeffs_map_points():
+    from aitra.data.receipts.noise import perspective_coeffs
+
+    src = [(0, 0), (100, 0), (100, 200), (0, 200)]
+    dst = [(5, 3), (110, 8), (104, 215), (-2, 207)]
+    a, b, c, d, e, f, g, h = perspective_coeffs(dst, src)
+    for (x, y), (u, v) in zip(dst, src):
+        den = g * x + h * y + 1
+        assert abs((a * x + b * y + c) / den - u) < 1e-6 and abs((d * x + e * y + f) / den - v) < 1e-6
+
+
+def test_remap_identity_and_fill():
+    import numpy as np
+
+    from aitra.data.receipts.noise import remap
+
+    arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+    yy, xx = np.mgrid[0:3, 0:4].astype(np.float32)
+    assert np.allclose(remap(arr, yy, xx, -1), arr)
+    assert np.allclose(remap(arr, yy, xx + 10, -1), -1)
+
+
+@pytest.mark.parametrize("level", ["none", "light", "heavy", "mixed"])
+def test_degrade_levels_are_seeded(level):
+    import numpy as np
+    from PIL import Image
+
+    from aitra.data.receipts.noise import degrade
+
+    img = Image.new("L", (120, 200), 245)
+    img.paste(30, (20, 40, 100, 60))  # a dark "text" bar
+    a, pa = degrade(img, np.random.default_rng(5), level)
+    b, pb = degrade(img, np.random.default_rng(5), level)
+    assert a.mode == "RGB" and pa == pb and a.tobytes() == b.tobytes()
+    assert pa["level"] in ("none", "light", "heavy")
+
+
+def test_split_is_stable_and_near_fraction():
+    from aitra.data.receipts.generate import split_of
+
+    splits = [split_of(1207, i, 0.1) for i in range(5000)]
+    assert 0.08 < splits.count("dev") / len(splits) < 0.12
+    assert splits[:100] == [split_of(1207, i, 0.1) for i in range(100)]
+    assert all(split_of(1, i, 0.0) == "train" for i in range(50))
+
+
+@needs_menu
+@needs_fonts
+def test_review_guard_blocks_large_sets(tmp_path: Path):
+    with pytest.raises(RuntimeError, match="provisional"):
+        generate(tmp_path, n=51, seed=1)
+
+
+@needs_menu
+@needs_fonts
+def test_generate_heavy_with_splits(tmp_path: Path):
+    m = generate(tmp_path, n=12, seed=3, noise="mixed", dev_fraction=0.5)
+    assert check_dir(tmp_path) == []
+    assert m["splits"]["train"] + m["splits"]["dev"] == 12 and m["splits"]["dev"] > 0
+    meta = [json.loads(l) for l in (tmp_path / "meta.jsonl").read_text(encoding="utf-8").splitlines()]
+    dev = (tmp_path / "splits" / "dev.txt").read_text(encoding="utf-8").split()
+    assert sorted(x["id"] for x in meta if x["split"] == "dev") == sorted(dev)
+
+
 @needs_menu
 def test_real_catalog_loads():
     cat = load_catalog()
