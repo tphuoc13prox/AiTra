@@ -173,7 +173,7 @@ def test_name_not_confused_with_accented_item():
 def test_all_lowercase_sentence():
     got = parse_split("phuoc pho bo, khoi com tam", PHO)
     assert [a.item for a in got.assignments] == [0, 2]
-    assert canonical(got, 4)["people"] == ("khoi", "phuoc")
+    assert canonical(got, 4)["people"] == frozenset({"khoi", "phuoc"})
 
 
 def test_self_pronoun():
@@ -235,9 +235,8 @@ def test_units_when_count_below_quantity():
     gold = SplitInstruction(people=["Phước", "Khôi", "Nam"], assignments=[Assignment(item=0, people=["Phước"], units=[2])])
     assert exact_match(got, gold, 2, q)
     # 2 of 3 to Phước + the last one shared by all three
-    shares = dict(canonical(gold, 2, q)["items"][0])
-    from fractions import Fraction
-    assert shares["phước"] == Fraction(2, 3) + Fraction(1, 9)
+    shares = dict(canonical(gold, 2, q)["shares"][0])
+    assert shares["phước"] == pytest.approx(2 / 3 + 1 / 9)
 
 
 def test_counts_covering_the_line_equal_weights():
@@ -291,3 +290,40 @@ def test_lowercase_mid_name_word_still_matches():
     # Without a competing keyword or name, a brand word inside the name still finds the item.
     got = parse_split("Phước 2 tiger, Nam 1", ["Bia Tiger", "Mực nướng"])
     assert got.assignments == [Assignment(item=0, people=["Phước", "Nam"], weights=[2, 1])]
+
+
+# --- canonical form delegates to S5's official aitra.eval.metrics (ADR-0003 §7) ---------------
+
+
+def test_canonical_is_s5_official_form():
+    from aitra.eval.metrics import canonical_split, score_split
+
+    pred = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=0, people=["Phước"])])
+    gold = SplitInstruction(people=["PHƯỚC", "nam"], assignments=[Assignment(item=0, people=["PHƯỚC"])])
+    assert canonical(pred, 2) == canonical_split(pred, [None, None])
+    assert exact_match(pred, gold, 2) == bool(score_split(pred, gold, [None, None])["exact"]) is True
+
+
+def test_anonymous_people_match_up_to_relabeling():
+    pred = SplitInstruction(people=["Người 1", "Người 2"], assignments=[Assignment(item=0, people=["Người 2"])])
+    gold = SplitInstruction(people=["Nguoi 1", "người2"], assignments=[Assignment(item=0, people=["Nguoi 1"])])
+    assert exact_match(pred, gold, 2)
+
+
+def test_units_without_quantity_read_as_weights():
+    units = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=0, people=["Phước", "Nam"], units=[2, 1])])
+    weights = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=0, people=["Phước", "Nam"], weights=[2, 1])])
+    assert exact_match(units, weights, 1)  # quantity unknown
+    assert not exact_match(units, weights, 1, [5])  # 2 + 1 of 5, the rest shared
+
+
+def test_unresolvable_prediction_is_a_miss():
+    from aitra.parser.canonical import NonCanonical
+
+    gold = SplitInstruction(people=["Phước", "Nam"])
+    bad = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=3, people=["Phước"])])
+    assert not exact_match(bad, gold, 2)
+    with pytest.raises(NonCanonical):
+        canonical(SplitInstruction(people=["Phước"], default_people=[]), 1)
+    with pytest.raises(NonCanonical):  # 4 units on a line of 3
+        canonical(SplitInstruction(people=["Phước"], assignments=[Assignment(item=0, people=["Phước"], units=[4])]), 1, [3])

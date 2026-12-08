@@ -145,7 +145,8 @@ def test_sl_le_units_with_free_and_fixed_quantities():
         ex = sample_example(rng, patterns, joiners, ["Phước", "Nam", "Lan"], ["Bia Tiger", "Mực nướng", "Lẩu thái"], quantities)
         (a,) = [x for x in ex.truth.assignments if x.units is not None]
         assert sum(a.units) < ex.quantities[a.item]
-        assert canonical(ex.truth, 3, ex.quantities)["items"][a.item][0] != "units"
+        share = dict(canonical(ex.truth, 3, ex.quantities)["shares"][a.item])
+        assert len(share) == len(ex.truth.people)  # the rest of the line is shared by the table
         assert rules_agree(ex.sentence, ex), ex.sentence
     with pytest.raises(SampleError):
         sample_example(rng, patterns, joiners, ["Phước", "Nam"], ["Bia Tiger"], [1.0])
