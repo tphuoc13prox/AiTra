@@ -34,6 +34,11 @@ from PIL import Image, ImageDraw, ImageFilter
 from .noise import _jpeg, _motion_blur, perspective_coeffs, remap, smooth_field
 
 MAX_LONG_SIDE = 2000  # px of the output photo
+# Text size at the reader's input. S1's frozen plan (reader-ft-plan "Image budget") resizes every image to
+# at most B*28^2 pixels with B in {1280, 1024, 768}; we size for the worst case B = 768. The printed font
+# size (em, before any photo step) times the paper's local scale must stay >= MIN_TEXT_PX_MODEL there.
+MODEL_MAX_PIXELS = 768 * 28 * 28
+MIN_TEXT_PX_MODEL = 11.0
 MIN_SCALE = 0.75  # never shrink the printed text more than this (18 px font -> 13.5 px)
 HAND_P = 0.3  # chance of trying to draw a hand (skipped when no placement avoids the priced lines)
 HEADER_CUT_P = 0.15  # chance that the frame's top edge cuts into the header
@@ -416,6 +421,14 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
     label_polys, merchant_polys = polys("label"), polys("merchant")
     if not label_polys:
         raise ValueError("photo noise needs text boxes of the priced lines")
+
+    def area(pts):
+        return 0.5 * abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1])))
+
+    # Smallest local scale of a priced-line box (keystone and foreshortening shrink some more than others).
+    lin = min(np.sqrt(area(poly) / max(1e-6, (x1 - x0 + 2 * disp) * (y1 - y0 + 2 * disp)))
+              for poly, (x0, y0, x1, y1) in zip(label_polys, boxes["label"]))
+    font_px = float(boxes.get("font_px", 18))
     R = _bbox(quad)
     P = _bbox([pt for poly in label_polys for pt in poly])
     M = _bbox([pt for poly in merchant_polys for pt in poly]) if merchant_polys else None
@@ -450,18 +463,24 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
             extra = fw / aspect - fh
             split = 0.0 if p["merchant_visible"] is False else rng.uniform()
             top, bottom = top - extra * split, bottom + extra * (1 - split)
-    p["scale"] = scale = _r(rng.uniform(MIN_SCALE, 1.25))
+    p["scale"] = scale = _r(max(rng.uniform(MIN_SCALE, 1.25), 1.01 * MIN_TEXT_PX_MODEL / (font_px * lin)))
     limit = MAX_LONG_SIDE / scale
+    # Largest frame (at scale 1) whose text still reaches MIN_TEXT_PX_MODEL after the reader's resize.
+    max_area = MODEL_MAX_PIXELS * (font_px * lin / MIN_TEXT_PX_MODEL) ** 2
+
+    def fits(fr):
+        fw, fh = fr[2] - fr[0], fr[3] - fr[1]
+        return max(fw, fh) <= limit and fw * fh <= max_area
+
     frame = [left, top, right, bottom]
-    if max(right - left, bottom - top) > limit:  # shrink the margins toward the core
+    if not fits(frame):  # shrink the margins toward the core
         lo_f, hi_f = 0.0, 1.0
         for _ in range(30):
             f = (lo_f + hi_f) / 2
-            cand = [c + (fr - c) * f for fr, c in zip(frame, core)]
-            if max(cand[2] - cand[0], cand[3] - cand[1]) > limit:
-                hi_f = f
-            else:
+            if fits([c + (fr - c) * f for fr, c in zip(frame, core)]):
                 lo_f = f
+            else:
+                hi_f = f
         frame = [c + (fr - c) * lo_f for fr, c in zip(frame, core)]
     left, top, right, bottom = frame
     W1, H1 = max(1, round(right - left)), max(1, round(bottom - top))
@@ -485,6 +504,8 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
     label_f = [to_frame(poly) for poly in label_polys]
     merchant_f = [to_frame(poly) for poly in merchant_polys] if p["merchant_visible"] else []
     p["frame"] = [W, H]
+    # Em height of the smallest priced-line text after S1's resize to MODEL_MAX_PIXELS (no upscaling).
+    p["text_px_model"] = _r(font_px * lin * sx * min(1.0, float(np.sqrt(MODEL_MAX_PIXELS / (W * H)))), 1)
     p["label_inside"] = all(0 <= x <= W and 0 <= y <= H for poly in label_f for x, y in poly)
     prot_img = Image.new("L", (W, H), 0)
     pd = ImageDraw.Draw(prot_img)

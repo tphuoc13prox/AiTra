@@ -306,5 +306,6 @@ def render_receipt(r: Receipt, layout: Layout, ink: int = 25, paper: int = 250) 
             draw.text((seg.x, y), seg.text, font=f, fill=ink, anchor=seg.anchor + "a",
                       stroke_width=1 if fake_bold else 0, stroke_fill=ink)
         y += row_h(row)
+    boxes["font_px"] = layout.font_px  # type: ignore[assignment]
     info.update(width=pen.width, height=height, rows=len(rows), text_boxes=boxes)
     return img, info
