@@ -47,7 +47,7 @@ def target_json(instr: SplitInstruction) -> str:
 
 ZERO_SHOT_INSTRUCTION = """You split a Vietnamese restaurant bill. Read the numbered receipt items and the sentence, then output ONLY one JSON object:
 {"people": [names as written in the sentence],
- "assignments": [{"item": <item number>, "people": [...], "weights": [...] or omit}],
+ "assignments": [{"item": <item number>, "people": [...], "weights": [...] or "units": [...] or omit}],
  "default_people": [who shares items nobody mentions] or omit for everyone,
  "treats": [{"payer": name, "covers": [names] or omit for everyone, "items": [item numbers] or omit for all}]}
 Rules: refer to items by their number ("x3" after an item is its quantity). "units" = how many of that line each person had when that is less than the whole line (the rest goes to default_people); "weights" = unequal shares of the whole line (e.g. 2 beers vs 1 on a line of 3). "X bao"/"X trả hết" = X pays for everyone; "X bao nước/drink" = X pays for the drinks; "X trả phần Y" = X pays Y's share. "còn lại"/"the rest" sets default_people. Do no arithmetic."""

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from aitra.data.splits.families import FAMILIES, Fill, Partial
 from aitra.data.splits.seeds import ROLES, SLOT_RE, SeedPattern
-from aitra.parser.rules import is_drink
+from aitra.parser.rules import NUMBER_WORDS, PHRASES, STOPWORDS, UNITS, is_drink
 from aitra.parser.text import fold, tokenize
 from aitra.schema import SplitInstruction, Treat
 
@@ -46,17 +46,30 @@ class Example:
         }
 
 
+# A mention must not end on a word the parser reads as something else: "BAO TỬ ẾCH" cut to
+# "bao" reads as a treat, "NGAO HAI CỒI" cut to "ngao hai" ends on the number "two".
+_KEYWORD_WORDS = {ph for phrases in PHRASES.values() for ph in phrases if " " not in ph}
+_BAD_LAST_WORDS = STOPWORDS | set(NUMBER_WORDS) | UNITS | _KEYWORD_WORDS
+
+
+def _ok_mention(words: list[str]) -> bool:
+    if any(any(c.isdigit() for c in w) for w in words):
+        return False  # digits in a mention would be read as counts
+    return words[-1].lower() not in _BAD_LAST_WORDS
+
+
 def item_mention(rng: random.Random, idx: int, items: list[str]) -> str:
-    """A way to refer to items[idx]: a word prefix of its name that no other item contains."""
+    """A way to refer to items[idx]: a word prefix of its name that no other item contains,
+    and that does not end on a keyword, stop word, number or unit. SampleError if none exists."""
     words = [t.text for t in tokenize(items[idx]) if t.is_word]
     others = [" " + " ".join(t.folded for t in tokenize(n) if t.is_word) + " " for j, n in enumerate(items) if j != idx]
     options = []
     for k in range(1, len(words) + 1):
         cand = " ".join(words[:k])
-        if not any(" " + fold(cand) + " " in o for o in others):
+        if _ok_mention(words[:k]) and not any(" " + fold(cand) + " " in o for o in others):
             options.append(cand)
     if not options:
-        options = [" ".join(words)]
+        raise SampleError(f"no safe mention for item {idx}")
     # Favor short mentions, as people type them; keep the full name sometimes.
     weights = [1.0 / (i + 1) for i in range(len(options))]
     weights[-1] += 0.5

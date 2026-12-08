@@ -254,3 +254,40 @@ def test_counts_covering_the_line_equal_weights():
 def test_lone_count_without_quantity_is_units():
     got = parse_split("Phước 2 bia, Nam mực", NHAU)
     assert got.assignments[0].units == [2]
+
+
+def test_mid_name_word_loses_to_capitalized_name():
+    # "Hoa" at clause start must be a person, not the middle word of "Hồng trà hoa hồng".
+    items = ["Hồng trà hoa hồng", "Bánh xào chảo"]
+    got = parse_split("Hoa với Tuấn chia đều", items)
+    assert got.people == ["Hoa", "Tuấn"] and got.assignments == []
+    got = parse_split("Tuấn bánh xào, Hoa trà hoa hồng", items)
+    assert exact_match(
+        got,
+        SplitInstruction(
+            people=["Tuấn", "Hoa"],
+            assignments=[Assignment(item=1, people=["Tuấn"]), Assignment(item=0, people=["Hoa"])],
+        ),
+        2,
+    )
+
+
+def test_mid_name_word_loses_to_keyword():
+    # "nước" is a drink category here, not the middle of "MỰC CHIÊN NƯỚC MẮM".
+    items = ["MỰC CHIÊN NƯỚC MẮM", "YAOURT ĐÁ"]
+    got = parse_split("Phước mực chiên, Nam bao nước", items)
+    assert exact_match(
+        got,
+        SplitInstruction(
+            people=["Phước", "Nam"],
+            assignments=[Assignment(item=0, people=["Phước"])],
+            treats=[Treat(payer="Nam", items=[1])],
+        ),
+        2,
+    )
+
+
+def test_lowercase_mid_name_word_still_matches():
+    # Without a competing keyword or name, a brand word inside the name still finds the item.
+    got = parse_split("Phước 2 tiger, Nam 1", ["Bia Tiger", "Mực nướng"])
+    assert got.assignments == [Assignment(item=0, people=["Phước", "Nam"], weights=[2, 1])]

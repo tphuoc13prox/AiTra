@@ -156,9 +156,16 @@ def _match_phrase(toks: list[Token], i: int, phrase: str, accented: bool) -> int
     return len(parts)
 
 
-def _best_item_span(toks: list[Token], i: int, refs: list[_ItemRef], accented: bool) -> tuple[int, tuple[int, ...]]:
-    """Longest run toks[i:i+k] that appears contiguously in some item name. Ties → all items."""
-    best_k, best = 0, []
+def _best_item_span(
+    toks: list[Token], i: int, refs: list[_ItemRef], accented: bool
+) -> tuple[int, tuple[int, ...], bool]:
+    """Longest run toks[i:i+k] that appears contiguously in some item name. Ties → all items.
+
+    The third value says whether a best match starts at the first word of its item name. People
+    refer to dishes by their head word ("phở", "bia"), so a one-word match in the middle of a name
+    ("hoa" in "Hồng trà hoa hồng", "nước" in "Mực chiên nước mắm") is weak evidence.
+    """
+    best_k, best, prefix = 0, [], False
     for idx, ref in enumerate(refs):
         rt = ref.tokens
         for start in range(len(rt)):
@@ -171,10 +178,12 @@ def _best_item_span(toks: list[Token], i: int, refs: list[_ItemRef], accented: b
             ):
                 k += 1
             if k > best_k:
-                best_k, best = k, [idx]
-            elif k == best_k and k > 0 and idx not in best:
-                best.append(idx)
-    return best_k, tuple(best)
+                best_k, best, prefix = k, [idx], start == 0
+            elif k == best_k and k > 0:
+                if idx not in best:
+                    best.append(idx)
+                prefix = prefix or start == 0
+    return best_k, tuple(best), prefix
 
 
 def _keyword_at(toks: list[Token], i: int, accented: bool) -> tuple[str, int]:
@@ -220,7 +229,7 @@ def _annotate(toks: list[Token], refs: list[_ItemRef], drinks: tuple[int, ...], 
             continue
 
         kind, klen = _keyword_at(toks, i, accented)
-        ik, items = _best_item_span(toks, i, refs, accented)
+        ik, items, at_start = _best_item_span(toks, i, refs, accented)
         num = _number_value(tok)
 
         # Self pronouns as a person.
@@ -240,10 +249,16 @@ def _annotate(toks: list[Token], refs: list[_ItemRef], drinks: tuple[int, ...], 
             clause_start = False
             continue
 
-        # Prefer a real item match over a category/keyword when it is at least as long,
-        # except that keyword verbs never count as single-token item matches.
-        single_kw = ik == 1 and (kind in {"treat", "share", "rest", "exclude", "everyone", "whole"} or _is_stop(tok, accented))
-        cap_name_like = ik == 1 and tok.is_capitalized and not clause_start and not tok.is_number
+        # Prefer a real item match over a category/keyword when it is at least as long, except:
+        # keyword verbs never count as single-word item matches, and a single word matched in the
+        # middle of an item name loses to any keyword ("nước" in "Mực chiên nước mắm") and to a
+        # capitalized word, which is then read as a name ("Hoa" vs "Hồng trà hoa hồng").
+        single_kw = ik == 1 and (
+            kind in {"treat", "share", "rest", "exclude", "everyone", "whole"}
+            or _is_stop(tok, accented)
+            or (bool(kind) and not at_start)
+        )
+        cap_name_like = ik == 1 and tok.is_capitalized and not tok.is_number and (not clause_start or not at_start)
         if ik > 0 and ik >= klen and not single_kw and not cap_name_like and not tok.is_number:
             elems.append(Elem("item", i, " ".join(t.text for t in toks[i : i + ik]), items=items))
             i += ik
@@ -289,7 +304,7 @@ def _next_is_unit_or_item(toks: list[Token], j: int, refs: list[_ItemRef], accen
         return False
     if toks[j].lower in UNITS:
         return True
-    k, _ = _best_item_span(toks, j, refs, accented)
+    k, _, _ = _best_item_span(toks, j, refs, accented)
     return k > 0
 
 

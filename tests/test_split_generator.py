@@ -158,3 +158,19 @@ def test_sl_counts_cover_fixed_quantity():
         (a,) = ex.truth.assignments
         assert a.units is None
         assert ex.quantities == [4.0]
+
+
+def test_item_mention_never_ends_on_keyword_number_or_unit():
+    rng = random.Random(0)
+    items = ["BAO TỬ ẾCH XÀO SẢ ỚT", "NGAO HAI CỒI NƯỚNG MỠ HÀNH", "NƯỚC CAM ÉP", "MỰC CHIÊN"]
+    for _ in range(200):
+        assert item_mention(rng, 0, items) not in {"bao"}
+        assert not item_mention(rng, 1, items).endswith(" hai")
+        assert item_mention(rng, 2, items) != "nước"
+    assert item_mention(rng, 0, items).startswith("bao tử")
+
+
+def test_item_mention_without_safe_option_raises():
+    rng = random.Random(0)
+    with pytest.raises(SampleError):
+        item_mention(rng, 0, ["COMBO 2", "COMBO 3"])  # only digit-bearing mentions are unique
