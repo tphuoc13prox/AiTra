@@ -213,10 +213,12 @@ def test_units_cover_whole_line_has_no_remainder():
     assert dict(canonical_split(s, [3])["shares"][0]) == {"a": pytest.approx(2 / 3), "b": pytest.approx(1 / 3)}
 
 
-def test_units_with_unknown_quantity_read_as_weights():
+def test_every_line_needs_a_quantity():
     s = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A", "B"], units=[2, 1])])
     w = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A", "B"], weights=[2, 1])])
-    assert score_split(s, w, [None])["exact"] == 1
+    assert score_split(s, w, [3])["exact"] == 1  # units covering the line = weights
+    with pytest.raises(ValueError, match="quantity"):
+        canonical_split(s, [None])
 
 
 def test_units_above_quantity_and_empty_default_are_wrong():

@@ -323,39 +323,68 @@ def test_runner_parser_tsv_and_sentence_batch(tmp_path, capsys):
     assert res["n_units"] == 2 and res["systems"]["m"]["exact_match"]["value"] == 0.5
 
 
-def test_gate3_tsv_quantities_from_xn_suffix(tmp_path):
+def _tsv(path: Path, rows):
+    header = [["id", "items", "sentence", "label"]]
+    path.write_text("".join("\t".join(r) + "\n" for r in header + rows), encoding="utf-8")
+
+
+def test_gate3_tsv_quantities_xn_suffix_else_one(tmp_path):
     pytest.importorskip("aitra.data.splits.labeled_tsv")
     from aitra.eval.metrics import canonical_split
     from aitra.eval.run import load_sentences_tsv
 
     tsv = tmp_path / "sent.tsv"
-    rows = [["id", "items", "sentence", "label"],
-            ["q1", "Bia Tiger x5 | Mực nướng", "Phước 2 bia, còn lại chia đều", "1=Phước:2; nguoi=Phước,Nam"],
-            ["q2", "Phở bò | Trà đá", "Phước 2 phở", "1=Phước:2; nguoi=Phước,Nam"]]
-    tsv.write_text("".join("\t".join(r) + "\n" for r in rows), encoding="utf-8")
+    _tsv(tsv, [["q1", "Bia Tiger x5 | Mực nướng", "Phước 2 bia, còn lại chia đều", "1=Phước:2; nguoi=Phước,Nam"],
+               ["q2", "Phở bò | Trà đá", "Phước nửa phở", "1=Phước:0.5; nguoi=Phước,Nam"]])
     gold = load_sentences_tsv(tsv)
-    assert gold["q1"][1] == [5.0, None] and gold["q2"][1] == [None, None]
+    assert gold["q1"][1] == [5.0, 1.0] and gold["q2"][1] == [1.0, 1.0]
 
     people = ["Phước", "Nam"]
-    units2 = SplitInstruction(people=people, assignments=[Assignment(item=0, people=["Phước"], units=[2])])
+
+    def frac(*w):
+        return SplitInstruction(people=people, assignments=[Assignment(item=0, people=people, weights=list(w))])
+
     whole = SplitInstruction(people=people, assignments=[Assignment(item=0, people=["Phước"])])
-    # x5 line: Phước 2 of 5 and the other 3 shared by everyone (0.4 + 0.3 vs 0.3), not the whole line
+    units2 = SplitInstruction(people=people, assignments=[Assignment(item=0, people=["Phước"], units=[2])])
+    half = SplitInstruction(people=people, assignments=[Assignment(item=0, people=["Phước"], units=[0.5])])
+    # x5 line: Phước 2 of 5 plus half of the other 3 = 0.7, Nam 0.3; not the whole line
     split, q = gold["q1"]
-    assert canonical_split(split, q) == canonical_split(units2, q) != canonical_split(whole, q)
-    two_fifths = SplitInstruction(people=people, assignments=[Assignment(item=0, people=["Phước", "Nam"],
-                                                                         weights=[0.7, 0.3])])
-    assert canonical_split(split, q) == canonical_split(two_fifths, q)
-    # no suffix: quantity unknown, units read as weights, so Phước pays the whole line
+    assert canonical_split(split, q) == canonical_split(units2, q) == canonical_split(frac(0.7, 0.3), q)
+    assert canonical_split(split, q) != canonical_split(whole, q)
+    # no suffix = quantity 1: Phước 0.5 of the line plus half of the rest = 0.75, Nam 0.25
     split, q = gold["q2"]
-    assert canonical_split(split, q) == canonical_split(units2, q) == canonical_split(whole, q)
+    assert canonical_split(split, q) == canonical_split(half, q) == canonical_split(frac(0.75, 0.25), q)
+    assert canonical_split(split, q) != canonical_split(whole, q)
 
     good, bad = tmp_path / "good", tmp_path / "bad"
-    for folder, q1_pred in ((good, units2), (bad, whole)):
+    for folder, pred in ((good, {"q1": units2, "q2": half}), (bad, {"q1": whole, "q2": half})):
         folder.mkdir()
-        (folder / "q1.json").write_text(q1_pred.model_dump_json(), encoding="utf-8")
-        (folder / "q2.json").write_text(units2.model_dump_json(), encoding="utf-8")
+        for k, v in pred.items():
+            (folder / f"{k}.json").write_text(v.model_dump_json(), encoding="utf-8")
     res = main(["parser", "--name", "g3q", "--gold", str(tsv), "--system", f"good={good}", "--baseline",
                 f"bad={bad}", "--out", str(tmp_path / "r.json"), "--B", "200"],
                look_log=tmp_path / "l.csv", real_dir=tmp_path / "no")
     assert res["systems"]["good"]["exact_match"]["value"] == 1.0
     assert res["systems"]["bad"]["exact_match"]["value"] == 0.5
+
+
+def test_hash_batch_s_refuses_rows_that_do_not_resolve(tmp_path, capsys):
+    pytest.importorskip("aitra.data.splits.labeled_tsv")
+    import hash_test_set
+    real = tmp_path / "real"
+    (real / "sentences").mkdir(parents=True)
+    tsv = real / "sentences" / "test_sentences.tsv"
+    ok_rows = [["s1", "Bia Tiger x5 | Mực nướng", "câu một bí mật", "1=Phước:2; nguoi=Phước,Nam"],
+               ["s2", "Lẩu | Bia", "câu hai bí mật", "1=Phước:2,Nam:1; nguoi=Phước,Nam"]]  # ratio stays weights
+    bad_rows = [["s3", "Phở bò | Trà đá", "câu ba bí mật", "1=Phước:2; nguoi=Phước,Nam"],  # forgot x2
+                ["s4", "Phở bò", "câu bốn bí mật", "5=Phước; nguoi=Phước,Nam"]]  # item out of range
+    _tsv(tsv, ok_rows + bad_rows)
+    out = tmp_path / "manifest-S.json"
+    args = ["--root", str(real), "--batch", "S", "--subdirs", "sentences", "--out", str(out)]
+    assert hash_test_set.main(args) == 2 and not out.exists()
+    printed = capsys.readouterr().out
+    assert "row s3: item 1: one person counted 2" in printed and "row s4:" in printed
+    assert "row s1" not in printed and "row s2" not in printed
+    assert "bí mật" not in printed and "Phước" not in printed and "Phở" not in printed  # ids and reasons only
+    _tsv(tsv, ok_rows + [["s3", "Phở bò x2 | Trà đá", "câu ba bí mật", "1=Phước:2; nguoi=Phước,Nam"]])
+    assert hash_test_set.main(args) == 0 and out.exists()

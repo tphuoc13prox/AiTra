@@ -17,8 +17,8 @@ Examples (run from the worktree root with PYTHONPATH=src):
 Gold formats
   reader : folder of aitra-label/1 files, or JSONL lines {"id", "receipt"}
   parser : folder of aitra-label/1 files (quantities from the receipt), JSONL lines
-           {"id", "split", "quantities" | "items" | "n_items"}, or the Gate 3 TSV
-           (id, items, sentence, label; quantity from an "xN" suffix, else unknown)
+           {"id", "split", "quantities" | "items" | "n_items"} (missing quantities = 1), or the
+           Gate 3 TSV (id, items, sentence, label; quantity from an "xN" suffix, else 1)
   e2e    : folder of aitra-label/1 files (gold amounts = aitra.calc.split(receipt, split) with the
            default rounding policy, ADR-0003 section 7), or folder/JSONL of
            {"id", "amounts": {person: vnd}} or SplitResult-like {"shares": [...]}
@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -49,6 +50,7 @@ from aitra.eval.looklog import LOOK_LOG, is_real_path, log_look, previous_runs
 from aitra.eval.manifest import load_manifest, paths_in, verify_manifest
 from aitra.eval.metrics import (
     ITEM_KEYS,
+    UNITS_TOL,
     NonCanonical,
     canonical_split,
     parse_amounts,
@@ -192,7 +194,7 @@ def load_gold(component: str, path: Path, ids: list[str] | None,
             out[i] = r
         elif component == "parser":
             s = parse_split(rec)
-            q = rec.get("quantities") or [None] * int(rec.get("n_items", len(rec.get("items") or [])))
+            q = rec.get("quantities") or [1.0] * int(rec.get("n_items", len(rec.get("items") or [])))
             if s is None or not q:
                 raise SystemExit(f"gold {i}: needs a valid split and quantities/items/n_items")
             out[i] = (s, q)
@@ -210,38 +212,58 @@ def load_sentences_tsv(path: Path) -> dict[str, Any]:
     """Gate 3 sentences: S3's TSV loader and label format (one parser of that format, not two).
 
     Quantities (ADR-0003 amendment 2026-12-08): a line written with an ``xN`` suffix
-    ("Bia Tiger x5") has quantity N; a line without a suffix has an unknown quantity (None), so
-    units on it are read as weights. The parser under test gets the same lines (S3's
-    ``format_input`` shows ``x5``), and gold and prediction are resolved with the same quantities.
+    ("Bia Tiger x5") has quantity N, a line without one has quantity 1 (the schema default and
+    what S3's loader and ``format_input`` use). Gold and prediction are resolved with the same
+    quantities, and the parser under test sees the same lines.
     """
     try:
-        from aitra.data.splits.labeled_tsv import load_labeled_tsv, parse_item
+        from aitra.data.splits.labeled_tsv import load_labeled_tsv
     except ImportError as e:  # S3's branch not merged yet
         raise SystemExit("reading the Gate 3 TSV needs aitra.data.splits.labeled_tsv (S3)") from e
-    written = _tsv_quantity_written(path, parse_item)
-    out = {}
-    for r in load_labeled_tsv(path):
-        flags = written.get(r.id)
-        if flags is None or len(flags) != len(r.quantities):
-            raise SystemExit(f"gold {r.id}: could not match the items column to S3's loader")
-        out[r.id] = (r.label, [q if w else None for q, w in zip(r.quantities, flags)])
-    return out
+    return {r.id: (r.label, list(r.quantities)) for r in load_labeled_tsv(path)}
 
 
-def _tsv_quantity_written(path: Path, parse_item: Callable[[str], tuple[str, float]]) -> dict[str, list[bool]]:
-    """id -> for each item cell, whether it ends with an xN suffix (S3's ``parse_item`` strips one)."""
-    import csv
+def check_sentences_tsv(path: Path) -> tuple[int, list[tuple[str, str]]]:
+    """Load every row through the official path (S3's row parser, then ``canonical_split``).
 
-    out: dict[str, list[bool]] = {}
-    with Path(path).open(encoding="utf-8-sig", newline="") as f:
-        rows = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
-        next(rows, None)  # header (S3's loader checks it)
-        for row in rows:
-            if len(row) < 2 or not any(c.strip() for c in row):
-                continue
-            cells = [c.strip() for c in row[1].split("|") if c.strip()]
-            out[row[0].strip()] = [parse_item(c)[0] != c for c in cells]
-    return out
+    Returns (rows, problems) with problems as (row id or line number, reason). A reason is a
+    fixed phrase or the canonical-form error; it never quotes the sentence, items or names.
+    Used by ``hash_test_set.py --batch S`` so a bad gold row is fixed before hashing.
+    """
+    from aitra.data.splits import labeled_tsv as lt
+    from aitra.data.splits.label_dsl import parse_label
+
+    rows, problems, seen = 0, [], set()
+    try:
+        all_rows = list(lt._rows(path))  # S3's reader (also used by its own checker); checks the header
+    except lt.LabelError:
+        return 0, [("header", "header must be: id, items, sentence, label")]
+    for lineno, row in all_rows:
+        rows += 1
+        rid = row[0].strip() if row and row[0].strip() else f"line {lineno}"
+        try:
+            ls = lt._parse_row(row)
+        except (lt.LabelError, ValueError):
+            problems.append((rid, "label or items cannot be parsed (run S3's checker on this row)"))
+            continue
+        if ls.id in seen:
+            problems.append((rid, "duplicate id"))
+        seen.add(ls.id)
+        try:
+            canonical_split(ls.label, ls.quantities)
+        except NonCanonical as e:
+            problems.append((rid, f"not resolvable: {e}"))
+        # S3's converter turns a count that covers the line into a plain assignment, so
+        # "1=X:2" on a line without xN silently means the whole line. With infinite quantities
+        # every count stays a raw count (units); one person counted above the line's quantity is
+        # a forgotten xN. Several people's counts above it stay relative weights (S3's policy).
+        raw = parse_label(row[3].strip(), len(ls.items), [math.inf] * len(ls.items))
+        for asg in raw.assignments:
+            q = ls.quantities[asg.item]
+            if asg.units is not None and len(asg.people) == 1 and sum(asg.units) > q + UNITS_TOL:
+                problems.append((rid, f"item {asg.item + 1}: one person counted {sum(asg.units):g} on a line "
+                                      f"of quantity {q:g}; write the quantity as xN in the items column"))
+    return rows, problems
 
 
 def _check_parser_gold(gold: dict[str, Any]) -> dict[str, Any]:

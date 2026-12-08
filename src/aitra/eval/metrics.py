@@ -140,13 +140,15 @@ def _is_anon(name: str) -> bool:
     return _ANON.match(name) is not None
 
 
-def canonical_split(s: SplitInstruction, quantities: Sequence[float | None]) -> dict[str, Any]:
+def canonical_split(s: SplitInstruction, quantities: Sequence[float]) -> dict[str, Any]:
     """Resolve an instruction against the receipt lines into a comparable form (ADR-0003 section 7).
 
-    ``quantities`` has one entry per receipt line: the printed quantity, or None when unknown
-    (Gate 3 test sentences list item names only). ``len(quantities)`` is the item count.
+    ``quantities`` has one entry per receipt line: its printed quantity (1 when none is printed,
+    the schema default; at Gate 3 the ``xN`` suffix, else 1). ``len(quantities)`` is the item count.
     """
     n_items = len(quantities)
+    if any(q is None or q <= 0 for q in quantities):
+        raise ValueError("every line needs a positive quantity (1 when none is printed)")
     people = frozenset(canon_person(p) for p in s.people)
     if s.default_people is not None and not s.default_people:
         raise NonCanonical("default_people is empty")
@@ -175,9 +177,7 @@ def canonical_split(s: SplitInstruction, quantities: Sequence[float | None]) -> 
             names = [canon_person(p) for p in a.people]
             if a.units is not None:
                 used = float(sum(a.units))
-                q = quantities[i]
-                if q is None:  # quantity unknown: the named units cover the line (read as weights)
-                    q = used
+                q = float(quantities[i])
                 if used > q + UNITS_TOL:
                     raise NonCanonical(f"item {i}: units {used:g} > quantity {q:g}")
                 add(frac, names, list(a.units), used / q)
@@ -220,7 +220,7 @@ def _compare(p: dict[str, Any], g: dict[str, Any]) -> dict[str, float]:
 
 
 def score_split(pred: SplitInstruction | None, gold: SplitInstruction,
-                quantities: Sequence[float | None]) -> dict[str, float]:
+                quantities: Sequence[float]) -> dict[str, float]:
     """Per-sentence scores: exact match plus diagnostics.
 
     Anonymous people ("Người 1..N") are interchangeable: the prediction's anonymous labels are

@@ -64,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
     manifest = build_manifest(args.root, args.batch, tuple(args.subdirs), exclude, known)
     c = manifest["counts"]
     blocking = blocking_problems(c, labels="labels" in args.subdirs)
+    if "sentences" in args.subdirs:
+        blocking += sentence_problems(args.root, manifest)
     if blocking:  # a manifest is written once, so fix these first (ADR-0003 1a)
         print(f"batch {args.batch}: NOT written ({len(blocking)} problems to fix first)")
         for p in blocking:
@@ -103,6 +105,24 @@ def blocking_problems(c: dict, labels: bool) -> list[str]:
         out.append(f"{c['unreadable_labels']} label files are not valid JSON: open them in the labeler and save again")
     if labels and c["scored_source_missing"]:
         out.append(f"{c['scored_source_missing']} scored receipts have no source (own/web): set it in the labeler")
+    return out
+
+
+def sentence_problems(root: Path, manifest: dict) -> list[str]:
+    """Gate 3 TSV rows that do not load or resolve on the official path (ADR-0003 section 7).
+
+    Prints row ids and reasons only, never sentences, items or names.
+    """
+    try:
+        import aitra.data.splits.labeled_tsv  # noqa: F401  (S3's loader, the official path)
+        from aitra.eval.run import check_sentences_tsv
+    except ImportError:
+        return ["cannot check the sentences: aitra.data.splits.labeled_tsv (S3) is missing"]
+    out = []
+    for e in manifest["files"]:
+        if e["path"].startswith("sentences/") and e["path"].lower().endswith(".tsv"):
+            _, problems = check_sentences_tsv(Path(root) / e["path"])
+            out += [f"{e['path']} row {rid}: {why}" for rid, why in problems]
     return out
 
 
