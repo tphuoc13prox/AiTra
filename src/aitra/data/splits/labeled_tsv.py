@@ -86,19 +86,18 @@ def load_labeled_tsv(path: Path) -> list[LabeledSentence]:
 
 
 def check(path: Path) -> int:
-    errors, n, seen = 0, 0, set()
-    for lineno, row in _rows(path):
-        n += 1
-        try:
-            ls = _parse_row(row)
-            if ls.id in seen:
-                raise LabelError("duplicate id")
-            seen.add(ls.id)
-        except (LabelError, ValueError) as e:
-            errors += 1
-            print(f"line {lineno}: {e}")
-    print(f"{n} rows, {errors} errors")
-    return 1 if errors else 0
+    """Phuoc's pre-hash check: the same rules as the batch-S hash (S5's ``check_sentences_tsv``).
+
+    Prints row ids and reasons only. Catches unparsable labels, duplicate ids, gold that does not
+    resolve, and a forgotten ``xN`` (one person counted above a line's quantity).
+    """
+    from aitra.eval.run import check_sentences_tsv  # one checker for S3 and the hash script
+
+    n, problems = check_sentences_tsv(Path(path))
+    for rid, reason in problems:
+        print(f"row {rid}: {reason}")
+    print(f"{n} rows, {len(problems)} problems")
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":

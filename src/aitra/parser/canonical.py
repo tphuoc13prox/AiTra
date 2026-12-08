@@ -7,8 +7,8 @@ and the Gate 3 metric use exactly the same equivalence:
 - people compared NFC + casefold; speaker written ``Tôi``; counted-only people ``Người 1..N``,
   matched up to relabeling by ``score_split``;
 - an item left to ``default_people``, listed with everyone, or with equal weights is the same;
-- ``units`` resolve against the line's printed quantity (rest to ``default_people``); with the
-  quantity unknown they are read as weights;
+- every line has a quantity: the printed one, or 1 when none is printed (schema default; at
+  Gate 3 the ``xN`` suffix, else 1). ``units`` resolve against it, the rest to ``default_people``;
 - a treat covering nobody else is dropped; ``covers=None`` / ``items=None`` mean everyone / all;
 - not resolvable (``NonCanonical``): an item index out of range, two assignments for one item,
   units above the quantity, ``default_people == []``.
@@ -28,23 +28,26 @@ from aitra.schema import Assignment, SplitInstruction
 __all__ = ["NonCanonical", "assignment_from_counts", "canonical", "exact_match", "item_accuracy"]
 
 
-def _quantities(n_items: int, quantities: Sequence[float | None] | None) -> list[float | None]:
+def _quantities(n_items: int, quantities: Sequence[float | None] | None) -> list[float]:
+    """No list, or a None entry, means no printed quantity: 1 (coordinator rule, 8 Dec)."""
     if quantities is None:
-        return [None] * n_items
+        return [1.0] * n_items
     if len(quantities) != n_items:
         raise ValueError(f"{len(quantities)} quantities for {n_items} items")
-    return list(quantities)
+    return [1.0 if q is None else float(q) for q in quantities]
 
 
 def assignment_from_counts(item: int, people: list[str], counts: list[float], quantity: float | None) -> Assignment:
     """Turn "Phước 2, Nam 1" (counts said in the sentence) into an Assignment.
 
-    Counts below the line's quantity → ``units`` (rest to default_people); a lone person with a
-    count on a line of unknown quantity → ``units`` (resolved as the whole line); equal counts
-    covering the line → equal split; otherwise → relative ``weights``.
+    ``quantity`` None means none printed: 1. Counts below the line's quantity → ``units`` (rest to
+    default_people); equal counts reaching it → equal split; otherwise → relative ``weights``.
+    One person counted above the quantity ("1=Phước:2" on a line without xN) is a forgotten xN:
+    S5's ``check_sentences_tsv`` refuses such gold rows (S3's checker CLI calls it).
     """
+    q = 1.0 if quantity is None else quantity
     total = sum(counts)
-    if (quantity is not None and total < quantity) or (quantity is None and len(people) == 1):
+    if total < q:
         return Assignment(item=item, people=people, units=counts)
     if len(set(counts)) == 1:
         return Assignment(item=item, people=people)

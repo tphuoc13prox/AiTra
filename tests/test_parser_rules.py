@@ -250,9 +250,10 @@ def test_counts_covering_the_line_equal_weights():
     assert not exact_match(got5, as_weights, 1, [5])
 
 
-def test_lone_count_without_quantity_is_units():
+def test_count_on_line_without_quantity_means_the_line():
+    # Item names only: every line counts as quantity 1, so "Phước 2 bia" is Phước's whole line.
     got = parse_split("Phước 2 bia, Nam mực", NHAU)
-    assert got.assignments[0].units == [2]
+    assert got.assignments[0] == Assignment(item=0, people=["Phước"])
 
 
 def test_mid_name_word_loses_to_capitalized_name():
@@ -300,8 +301,8 @@ def test_canonical_is_s5_official_form():
 
     pred = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=0, people=["Phước"])])
     gold = SplitInstruction(people=["PHƯỚC", "nam"], assignments=[Assignment(item=0, people=["PHƯỚC"])])
-    assert canonical(pred, 2) == canonical_split(pred, [None, None])
-    assert exact_match(pred, gold, 2) == bool(score_split(pred, gold, [None, None])["exact"]) is True
+    assert canonical(pred, 2) == canonical_split(pred, [1, 1])
+    assert exact_match(pred, gold, 2) == bool(score_split(pred, gold, [1, 1])["exact"]) is True
 
 
 def test_anonymous_people_match_up_to_relabeling():
@@ -310,11 +311,16 @@ def test_anonymous_people_match_up_to_relabeling():
     assert exact_match(pred, gold, 2)
 
 
-def test_units_without_quantity_read_as_weights():
+def test_no_printed_quantity_is_one():
+    from aitra.parser.canonical import NonCanonical
+
     units = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=0, people=["Phước", "Nam"], units=[2, 1])])
     weights = SplitInstruction(people=["Phước", "Nam"], assignments=[Assignment(item=0, people=["Phước", "Nam"], weights=[2, 1])])
-    assert exact_match(units, weights, 1)  # quantity unknown
+    assert exact_match(units, weights, 1, [3])  # 2 + 1 of 3: the same split
     assert not exact_match(units, weights, 1, [5])  # 2 + 1 of 5, the rest shared
+    with pytest.raises(NonCanonical):  # no quantity = 1, and 3 units do not fit
+        canonical(units, 1)
+    assert canonical(weights, 1) == canonical(weights, 1, [None]) == canonical(weights, 1, [1])
 
 
 def test_unresolvable_prediction_is_a_miss():

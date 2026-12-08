@@ -101,9 +101,9 @@ def test_label_dsl():
     assert parse_label("1=Phước; 2=Khôi; bao=Khôi", 2).treats == [Treat(payer="Khôi")]
     assert parse_label("1=Phước:2; 2=Khôi", 2, [3, 1]).assignments[0].units == [2]
     assert parse_label("1=Phước:2,Khôi:1", 2, [3, 1]).assignments[0].weights == [2, 1]
-    for bad_counts in ("1=Phước:2", "1=Phước:2,Khôi:1"):  # line 1 has no xN: quantity 1
-        with pytest.raises(LabelError):
-            parse_label(bad_counts, 2, [1, 1])
+    # no xN = quantity 1: a ratio of several people stays weights, one person's count is the line
+    assert parse_label("1=Phước:2,Khôi:1", 2, [1, 1]).assignments[0].weights == [2, 1]
+    assert parse_label("1=Phước:2", 2, [1, 1]).assignments[0] == Assignment(item=0, people=["Phước"])
     for bad in ["4=Phước", "1=Phước; 1=Khôi", "nguoi=Phước; 1=Khôi", "1=Phước:2,Khôi", "xx"]:
         with pytest.raises(LabelError):
             parse_label(bad, 3)
@@ -178,3 +178,21 @@ def test_item_mention_without_safe_option_raises():
     rng = random.Random(0)
     with pytest.raises(SampleError):
         item_mention(rng, 0, ["COMBO 2", "COMBO 3"])  # only digit-bearing mentions are unique
+
+
+def test_checker_uses_hash_rules_and_flags_forgotten_xn(tmp_path, capsys):
+    from aitra.data.splits.labeled_tsv import check
+
+    p = tmp_path / "t.tsv"
+    p.write_text(
+        "id\titems\tsentence\tlabel\n"
+        "ok1\tBia Tiger x5 | Mực\tcâu một\t1=Phước:2; nguoi=Phước,Nam\n"
+        "ok2\tLẩu | Bia\tcâu hai\t1=Phước:2,Nam:1; nguoi=Phước,Nam\n"
+        "bad\tPhở bò | Trà đá\tcâu ba\t1=Phước:2; nguoi=Phước,Nam\n",
+        encoding="utf-8",
+    )
+    assert check(p) == 1
+    out = capsys.readouterr().out
+    assert "row bad: item 1: one person counted 2" in out
+    assert "row ok1" not in out and "row ok2" not in out
+    assert "câu" not in out and "Phước" not in out  # ids and reasons only

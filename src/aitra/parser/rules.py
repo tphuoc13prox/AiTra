@@ -511,7 +511,7 @@ def parse_split(sentence: str, items: Sequence[str | LineItem]) -> SplitInstruct
     "Phước 2 bia" means 2 of the line (``units``, rest to default_people) or a relative share.
     """
     names = [it.name if isinstance(it, LineItem) else str(it) for it in items]
-    quantities = [it.quantity if isinstance(it, LineItem) else None for it in items]
+    quantities = [it.quantity if isinstance(it, LineItem) else 1.0 for it in items]  # none printed = 1
     n_items = len(names)
     refs = _item_refs(names)
     drinks = tuple(i for i, n in enumerate(names) if is_drink(n))
