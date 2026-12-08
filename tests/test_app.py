@@ -53,12 +53,14 @@ def test_fix_a_line_flow(client):
     assert amounts == {"Phước": 0, "Khôi": 0, "Nam": 567_000, "Linh": 0}
 
 
-def test_split_rounding_option(client):
+def test_split_uses_largest_remainder_only(client):
     receipt = Receipt(items=[LineItem(name="Bánh xèo", amount=100_000)], total=100_000).model_dump()
     body = {"receipt": receipt, "sentence": "Phước, Khôi, Nam chia đều"}
-    lr = client.post("/api/split", json=body).json()["result"]
-    near = client.post("/api/split", json=body | {"rounding": "nearest"}).json()["result"]
-    assert lr["rounding_diff"] == 0 and near["rounding_diff"] == -1_000
+    for b in (body, body | {"rounding": "nearest"}):  # a client cannot pick another policy
+        res = client.post("/api/split", json=b).json()["result"]
+        assert res["rounding_diff"] == 0
+        assert {s["person"]: s["amount"] for s in res["shares"]} == {"Phước": 33_000, "Khôi": 34_000, "Nam": 33_000}
+    assert 'id="rounding"' not in client.get("/").text
 
 
 def test_read_rejects_empty_upload(client):

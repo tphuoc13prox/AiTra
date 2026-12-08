@@ -76,8 +76,6 @@
   .vatinc input { width: auto; min-height: 0; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
   .chip { font-size: 13px; padding: 6px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--text); border: 0; min-height: 0; font-weight: 500; }
-  details { margin-bottom: 12px; font-size: 14px; color: var(--muted); }
-  details select { margin-top: 6px; }
   .person { border-bottom: 1px solid var(--line); padding: 10px 0; }
   .person:last-child { border-bottom: 0; }
   .person summary { display: flex; justify-content: space-between; align-items: baseline; cursor: pointer; list-style: none; color: var(--text); font-size: 16px; }
@@ -128,13 +126,6 @@
     <h2>3 · Ai trả gì?</h2>
     <textarea id="sentence" placeholder="Ví dụ: Phước, Khôi, Nam chia đều, Nam bao"></textarea>
     <div class="chips" id="chips"></div>
-    <details>
-      <summary>Cách làm tròn</summary>
-      <select id="rounding">
-        <option value="largest_remainder">Tổng các phần khớp hóa đơn (largest remainder)</option>
-        <option value="nearest">Làm tròn từng người</option>
-      </select>
-    </details>
     <button id="split-btn" style="width:100%">Chia tiền</button>
   </section>
 
@@ -340,7 +331,7 @@ $("split-btn").addEventListener("click", async () => {
   const btn = $("split-btn");
   busy(btn, true, "Đang chia…");
   try {
-    const r = await postJSON("/api/split", { receipt: state.receipt, sentence, rounding: $("rounding").value });
+    const r = await postJSON("/api/split", { receipt: state.receipt, sentence });
     renderResult(r);
   } catch (e) {
     showError(out, e.message);

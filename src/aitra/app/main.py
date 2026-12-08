@@ -8,7 +8,7 @@ Run with ``python -m aitra.app`` (see ``aitra.app.__main__``). Endpoints:
 - ``GET  /api/demo``              demo bills (no photo needed)
 - ``GET  /api/demo/{name}``       ``{receipt, check}`` for a demo bill
 - ``POST /api/check``             ``Receipt`` JSON -> ``CheckResult`` (after the user edits a line)
-- ``POST /api/split``             ``{receipt, sentence, rounding}`` -> ``{instruction, result, check, timings_ms}``
+- ``POST /api/split``             ``{receipt, sentence}`` -> ``{instruction, result, check, timings_ms}``
 
 Uploaded photos are written to a temporary file for the reader and deleted right after.
 """
@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from aitra.app.interfaces import Engines, ParseError, ReadError, engines_from_env
 from aitra.app.stubs import DEMO_RECEIPTS
-from aitra.calc import DEFAULT_ROUNDING, Rounding, SplitError, split
+from aitra.calc import SplitError, split
 from aitra.check import CheckResult, check
 from aitra.schema import Receipt, SplitInstruction, SplitResult
 
@@ -43,7 +43,6 @@ class ReadResponse(BaseModel):
 class SplitRequest(BaseModel):
     receipt: Receipt
     sentence: str = Field(min_length=1, max_length=1000)
-    rounding: Rounding = DEFAULT_ROUNDING
 
 
 class SplitResponse(BaseModel):
@@ -122,7 +121,7 @@ def create_app(engines: Engines | None = None) -> FastAPI:
         t_parse = _ms(t0)
         t0 = time.perf_counter()
         try:
-            result = split(req.receipt, instruction, rounding=req.rounding)
+            result = split(req.receipt, instruction)  # ADR-0005: default (largest remainder) only
         except SplitError as e:
             raise HTTPException(422, f"Không chia được: {e}") from e
         t_calc = _ms(t0)
