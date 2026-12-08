@@ -80,6 +80,9 @@ def test_server_roundtrip(tmp_path):
         assert [i["stem"] for i in st["images"]] == ["r01"] and st["unsupported"] == ["r02.heic"]
         assert urllib.request.urlopen(base + "/").status == 200
         assert urllib.request.urlopen(base + "/image?stem=r01").read() == b"\xff\xd8 dummy"
+        no_source = {k: v for k, v in RECORD.items() if k != "source"}
+        code, res = _post(base + "/api/save", {"stem": "r01", "record": no_source})
+        assert code == 200 and res["status"] == "partial" and any("no source" in w for w in res["warnings"])
         code, res = _post(base + "/api/save", {"stem": "r01", "record": RECORD})
         assert code == 200 and res["ok"] and res["status"] == "complete"
         lab = load_label(tmp_path / "labels" / "r01.json")

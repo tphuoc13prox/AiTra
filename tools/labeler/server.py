@@ -90,7 +90,7 @@ class Store:
         if p.exists():
             try:
                 rec = LabelRecord.model_validate_json(p.read_text(encoding="utf-8"))
-                st = "excluded" if rec.exclude else ("complete" if rec.complete else "partial")
+                st = "excluded" if rec.exclude else ("complete" if rec.complete and rec.source else "partial")
             except (ValidationError, OSError):
                 st = "broken"
         elif self.drafts and self._draft_path(stem):

@@ -322,8 +322,13 @@ async function save(next) {
   showMsgs(res);
   if (!res.ok) { $("status").innerHTML = `<span class="err">Chưa lưu: sửa lỗi đỏ</span>`; return; }
   dirty = false; $("title").textContent = cur;
-  $("status").innerHTML = `<span class="okm">Đã lưu ${new Date().toLocaleTimeString("vi-VN")}</span>`;
+  const nw = (res.warnings || []).length;
+  const noSource = !CFG.receipt_only && !$("exclude").checked && !$("source").value;
+  $("status").innerHTML = `<span class="okm">Đã lưu ${new Date().toLocaleTimeString("vi-VN")}</span>` +
+    (nw ? ` · <span class="warn">${nw} cảnh báo, xem bên dưới</span>` : "") +
+    (noSource ? ` · <span class="err">Chưa chọn Nguồn (own/web): cần có trước khi băm</span>` : "");
   await loadState(true);
+  if (next && noSource) { $("source").focus(); return; }  // stay until the source is set
   if (next) {
     const i = IMAGES.findIndex(x => x.stem === cur);
     const nxt = IMAGES.slice(i + 1).concat(IMAGES.slice(0, i)).find(x => x.status !== "complete" && x.status !== "excluded");
