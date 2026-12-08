@@ -84,10 +84,10 @@ P4_LIMIT_RATIO = 0.50
 
 def build_config(model: str, config: str, steps: int) -> dict[str, Any]:
     """Frozen settings from the plan. Retries are cumulative: retry2 includes retry1, retry3 both."""
-    if config == "secondary" and model != "vintern":
-        raise SystemExit("--config secondary exists only for --model vintern (see the plan)")
+    if config in ("secondary", "stress") and model != "vintern":
+        raise SystemExit(f"--config {config} exists only for --model vintern (see the plan)")
 
-    level = {"primary": 0, "secondary": 0, "retry1": 1, "retry2": 2, "retry3": 3}[config]
+    level = {"primary": 0, "secondary": 0, "stress": 0, "retry1": 1, "retry2": 2, "retry3": 3}[config]
     cfg: dict[str, Any] = {
         "experiment": EXPERIMENT,
         "model": model,
@@ -125,6 +125,9 @@ def build_config(model: str, config: str, steps: int) -> dict[str, Any]:
     }
     if model == "vintern":
         cfg["image"] = {"tile": 448, "max_num": 4 if level >= 1 else 6, "thumbnail": True, "min_num": 1}
+        if config == "stress":
+            # Amendment 2026-12-08 (A3 option a): informational, forces 2 wide x 3 high + thumbnail = 7 tiles.
+            cfg["image"]["force_grid_wh"] = [2, 3]
         cfg["max_seq_len"] = 2816 - (256 if level >= 2 else 0)
         cfg["attention"] = {"vision": "eager (naive, remote code)", "llm": "sdpa (overridden after load)"}
     else:
@@ -226,14 +229,18 @@ def _closest_aspect_ratio(aspect, ratios, width, height, tile):
     return best
 
 
-def vintern_tiles(image: Image.Image, tile: int, min_num: int, max_num: int, thumbnail: bool):
+def vintern_tiles(image: Image.Image, tile: int, min_num: int, max_num: int, thumbnail: bool,
+                  force_grid_wh: list[int] | None = None):
     w, h = image.size
-    ratios = sorted(
-        {(i, j) for n in range(min_num, max_num + 1) for i in range(1, n + 1) for j in range(1, n + 1)
-         if min_num <= i * j <= max_num},
-        key=lambda x: x[0] * x[1],
-    )
-    gw, gh = _closest_aspect_ratio(w / h, ratios, w, h, tile)
+    if force_grid_wh is not None:
+        gw, gh = force_grid_wh
+    else:
+        ratios = sorted(
+            {(i, j) for n in range(min_num, max_num + 1) for i in range(1, n + 1) for j in range(1, n + 1)
+             if min_num <= i * j <= max_num},
+            key=lambda x: x[0] * x[1],
+        )
+        gw, gh = _closest_aspect_ratio(w / h, ratios, w, h, tile)
     resized = image.resize((tile * gw, tile * gh))
     tiles = []
     for idx in range(gw * gh):
@@ -253,7 +260,8 @@ def vintern_pixel_values(image: Image.Image, img_cfg: dict[str, Any]) -> tuple[t
         T.ToTensor(),
         T.Normalize(IMAGENET_MEAN, IMAGENET_STD),
     ])
-    tiles, grid = vintern_tiles(image, img_cfg["tile"], img_cfg["min_num"], img_cfg["max_num"], img_cfg["thumbnail"])
+    tiles, grid = vintern_tiles(image, img_cfg["tile"], img_cfg["min_num"], img_cfg["max_num"], img_cfg["thumbnail"],
+                                img_cfg.get("force_grid_wh"))
     return torch.stack([tf(t) for t in tiles]), list(grid)
 
 
@@ -793,7 +801,7 @@ def resume_check(cfg, args) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", choices=sorted(MODELS), required=True)
-    ap.add_argument("--config", choices=["primary", "retry1", "retry2", "retry3", "secondary"], default="primary")
+    ap.add_argument("--config", choices=["primary", "retry1", "retry2", "retry3", "secondary", "stress"], default="primary")
     ap.add_argument("--steps", type=int, default=OFFICIAL_STEPS)
     ap.add_argument("--resume-check", action="store_true")
     ap.add_argument("--phase", choices=["full", "first", "resume"], default="full", help=argparse.SUPPRESS)
