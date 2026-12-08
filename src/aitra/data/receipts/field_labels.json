@@ -1,6 +1,6 @@
 {
-  "_status": "PROVISIONAL - wording pending Phuoc's decision (ADR-0004, D3). Images rendered with this file are for review only, not for training.",
-  "_source": "Minimum wording for a readable receipt; the task brief named Tổng cộng, Thành tiền, VAT, Subtotal, Total.",
+  "_status": "approved by Phuoc 2026-12-08 (ADR-0004 D3)",
+  "_source": "approved by Phuoc 2026-12-08 (ADR-0004 D3)",
   "title": ["HÓA ĐƠN THANH TOÁN", "PHIẾU THANH TOÁN", "HÓA ĐƠN", "RECEIPT"],
   "item": ["Tên món", "Món", "Item"],
   "qty": ["SL", "Qty"],

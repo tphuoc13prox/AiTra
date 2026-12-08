@@ -32,7 +32,7 @@ from .noise import degrade
 from .render import render_receipt, usable_fonts
 from .spec import arithmetic_errors, sample_receipt
 
-GENERATOR_VERSION = "v0"
+GENERATOR_VERSION = "v1"  # v0: 7 Dec review set (provisional wording); v1: approved wording, training set
 DEFAULT_DEV_FRACTION = 0.1
 # While field_labels.json is provisional (ADR-0004, D3) a run may make at most this many images.
 REVIEW_BATCH_LIMIT = 50

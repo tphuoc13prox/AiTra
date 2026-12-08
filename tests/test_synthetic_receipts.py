@@ -157,7 +157,12 @@ def test_split_is_stable_and_near_fraction():
 
 @needs_menu
 @needs_fonts
-def test_review_guard_blocks_large_sets(tmp_path: Path):
+def test_review_guard_blocks_large_sets(tmp_path: Path, monkeypatch):
+    import aitra.data.receipts.generate as gen
+
+    assert not load_field_labels()["_status"].upper().startswith("PROVISIONAL")  # approved (ADR-0004 D3)
+    provisional = {**load_field_labels(), "_status": "PROVISIONAL - test"}
+    monkeypatch.setattr(gen, "load_field_labels", lambda: provisional)
     with pytest.raises(RuntimeError, match="provisional"):
         generate(tmp_path, n=51, seed=1)
 
