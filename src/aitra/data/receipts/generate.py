@@ -148,6 +148,7 @@ def _sample_counts(receipt: Receipt, meta: dict, split: str) -> Counter:
         counts["photo_angle_gt10"] += abs(n["angle"]) > 10
         counts["photo_softened"] += n["soften"] < 1
         counts["photo_text_px_model_lt14"] += n["text_px_model"] < 14
+        counts["photo_row_drift_gt1"] += n["row_drift"] > 1
     return counts
 
 

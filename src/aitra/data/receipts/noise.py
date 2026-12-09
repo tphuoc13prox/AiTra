@@ -28,7 +28,7 @@ from PIL import Image, ImageFilter
 
 NOISE_LEVELS = ("none", "light", "heavy", "mixed", "photo", "mixed_photo")
 MIX_WEIGHTS = {"none": 0.05, "light": 0.30, "heavy": 0.65}
-MIX_PHOTO_WEIGHTS = {"light": 0.05, "heavy": 0.15, "photo": 0.80}
+MIX_PHOTO_WEIGHTS = {"light": 0.10, "heavy": 0.05, "photo": 0.85}
 _TINT = np.array([255, 252, 245], dtype=np.float32) / 255.0
 
 

@@ -242,6 +242,7 @@ def test_photo_keeps_priced_lines_and_total_visible(monkeypatch):
         assert p["label_inside"] and all(_inside(poly, dbg["size"]) for poly in dbg["label_polys"])
         assert p["contrast"] >= ph.MIN_CONTRAST or p["soften"] == 0.0  # priced lines stay legible
         assert p["text_px_model"] >= ph.MIN_TEXT_PX_MODEL - 0.05  # big enough at S1's input budget
+        assert p["row_drift"] >= 0 and abs(p["angle"]) <= ph.ANGLE_BIG[1]
         if dbg["hand"] is not None:
             hands += 1
             assert not (dbg["hand"] & dbg["protected"]).any()

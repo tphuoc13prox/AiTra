@@ -38,6 +38,11 @@ MAX_LONG_SIDE = 2000  # px of the output photo
 # at most B*28^2 pixels with B in {1280, 1024, 768}; we size for the worst case B = 768. The printed font
 # size (em, before any photo step) times the paper's local scale must stay >= MIN_TEXT_PX_MODEL there.
 MODEL_MAX_PIXELS = 768 * 28 * 28
+# Rotation: mostly near level (clipped normal), sometimes clearly tilted. With ~25 px row pitch on 58 mm
+# paper, about 3-4 degrees already moves the right column by one row; ``params["row_drift"]`` records it.
+ANGLE_SMALL_P, ANGLE_SMALL_SD, ANGLE_SMALL_LIM = 0.90, 1.0, 3.0
+ANGLE_BIG = (3.0, 8.0)
+CORNER_JITTER_MAX = 0.01
 MIN_TEXT_PX_MODEL = 11.0
 MIN_SCALE = 0.75  # never shrink the printed text more than this (18 px font -> 13.5 px)
 HAND_P = 0.3  # chance of trying to draw a hand (skipped when no placement avoids the priced lines)
@@ -393,10 +398,13 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
     rgb, alpha, disp, printed = _paper(gray, rng, p)
 
     # Geometry: rotation, keystone (phone tilted toward the table), foreshortening, corner jitter.
-    p["angle"] = _r(rng.uniform(-8, 8) if rng.random() < 0.65 else rng.uniform(-20, 20))
+    if rng.random() < ANGLE_SMALL_P:
+        p["angle"] = _r(np.clip(rng.normal(0.0, ANGLE_SMALL_SD), -ANGLE_SMALL_LIM, ANGLE_SMALL_LIM))
+    else:
+        p["angle"] = _r(rng.choice([-1.0, 1.0]) * rng.uniform(*ANGLE_BIG))
     p["keystone"] = _r(rng.uniform(-0.1, 0.25))
     p["foreshorten"] = _r(rng.uniform(0.8, 1.0))
-    p["corner_jitter"] = _r(rng.uniform(0.0, 0.07))
+    p["corner_jitter"] = _r(rng.uniform(0.0, CORNER_JITTER_MAX))
     src = [(0.0, 0.0), (float(w), 0.0), (float(w), float(h)), (0.0, float(h))]
     ti, bi = max(p["keystone"], 0) * w / 2, max(-p["keystone"], 0) * w / 2
     hf = h * p["foreshorten"]
@@ -410,6 +418,15 @@ def photo(img: Image.Image, rng: np.random.Generator, boxes: dict, debug: dict |
         quad.append((float(cx + (x - cx) * np.cos(a) - (y - cy) * np.sin(a)),
                      float(cy + (x - cx) * np.sin(a) + (y - cy) * np.cos(a))))
     fwd = perspective_coeffs(src, quad)  # paper px -> table plane
+
+    # Row drift: how many row pitches the right end of a printed row sits above or below its left end.
+    pitch = float(boxes.get("font_px", 18)) * 1.35
+    drift = 0.0
+    for yc in sorted({round((b[1] + b[3]) / 2) for b in boxes.get("label", [])}):
+        (xa, ya), (xb, yb), (_, y0), (_, y1) = apply_homography(
+            fwd, [(12.0, yc), (w - 12.0, yc), (w / 2, yc), (w / 2, yc + pitch)])
+        drift = max(drift, abs(yb - ya) / max(1e-6, abs(y1 - y0)))
+    p["row_drift"] = _r(drift, 2)
 
     def polys(key):
         out = []
