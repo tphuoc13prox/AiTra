@@ -388,3 +388,27 @@ def test_hash_batch_s_refuses_rows_that_do_not_resolve(tmp_path, capsys):
     assert "bí mật" not in printed and "Phước" not in printed and "Phở" not in printed  # ids and reasons only
     _tsv(tsv, ok_rows + [["s3", "Phở bò x2 | Trà đá", "câu ba bí mật", "1=Phước:2; nguoi=Phước,Nam"]])
     assert hash_test_set.main(args) == 0 and out.exists()
+
+
+def test_phuoc_checker_shows_label_errors_and_hash_does_not(tmp_path, capsys):
+    pytest.importorskip("aitra.data.splits.labeled_tsv")
+    import hash_test_set
+    from aitra.data.splits.labeled_tsv import check
+    real = tmp_path / "real"
+    (real / "sentences").mkdir(parents=True)
+    tsv = real / "sentences" / "test_sentences.tsv"
+    _tsv(tsv, [["s1", "Lẩu | Bia", "câu một bí mật", "1=Phước; nguoi=Phước,Nam"],
+               ["s2", "Phở bò", "câu hai bí mật", "7=Phước; nguoi=Phước,Nam"],  # item out of range
+               ["s3", "Phở bò", "câu ba bí mật", "1=Phước,Khôi; nguoi=Phước,Nam"]])  # name not in nguoi=
+    assert check(tsv) == 1
+    shown = capsys.readouterr().out
+    assert "row s2: label or items cannot be parsed: item 7 out of range" in shown
+    assert "row s3:" in shown and "Khôi" in shown  # Phuoc sees what to fix
+    assert "bí mật" not in shown and "row s1" not in shown  # never the sentence
+
+    args = ["--root", str(real), "--batch", "S", "--subdirs", "sentences", "--out", str(tmp_path / "m.json")]
+    assert hash_test_set.main(args) == 2
+    hashed = capsys.readouterr().out
+    assert "row s2: label or items cannot be parsed; run `python -m aitra.data.splits.labeled_tsv" in hashed
+    assert "row s3:" in hashed
+    assert "out of range" not in hashed and "Khôi" not in hashed and "Phước" not in hashed and "bí mật" not in hashed

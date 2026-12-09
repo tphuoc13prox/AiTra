@@ -88,12 +88,15 @@ def load_labeled_tsv(path: Path) -> list[LabeledSentence]:
 def check(path: Path) -> int:
     """Phuoc's pre-hash check: the same rules as the batch-S hash (S5's ``check_sentences_tsv``).
 
-    Prints row ids and reasons only. Catches unparsable labels, duplicate ids, gold that does not
-    resolve, and a forgotten ``xN`` (one person counted above a line's quantity).
+    Prints row ids and reasons, never the sentence. For an unparsable label the reason includes
+    the label parser's message, which may quote label text such as names, so Claude sessions do
+    not run this on the test file (the hash script prints the reasons without it). Catches
+    unparsable labels, duplicate ids, gold that does not resolve, and a forgotten ``xN`` (one
+    person counted above a line's quantity).
     """
     from aitra.eval.run import check_sentences_tsv  # one checker for S3 and the hash script
 
-    n, problems = check_sentences_tsv(Path(path))
+    n, problems = check_sentences_tsv(Path(path), detail=True)  # Phuoc's own check: full reasons
     for rid, reason in problems:
         print(f"row {rid}: {reason}")
     print(f"{n} rows, {len(problems)} problems")

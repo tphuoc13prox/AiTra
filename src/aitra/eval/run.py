@@ -223,12 +223,14 @@ def load_sentences_tsv(path: Path) -> dict[str, Any]:
     return {r.id: (r.label, list(r.quantities)) for r in load_labeled_tsv(path)}
 
 
-def check_sentences_tsv(path: Path) -> tuple[int, list[tuple[str, str]]]:
+def check_sentences_tsv(path: Path, detail: bool = False) -> tuple[int, list[tuple[str, str]]]:
     """Load every row through the official path (S3's row parser, then ``canonical_split``).
 
-    Returns (rows, problems) with problems as (row id or line number, reason). A reason is a
-    fixed phrase or the canonical-form error; it never quotes the sentence, items or names.
-    Used by ``hash_test_set.py --batch S`` so a bad gold row is fixed before hashing.
+    Returns (rows, problems) with problems as (row id or line number, reason). By default a
+    reason is a fixed phrase or the canonical-form error and never quotes the sentence, items or
+    names: ``hash_test_set.py --batch S`` uses it, and a Claude session reads that output.
+    ``detail=True`` adds the label parser's own message (it may quote label text such as names);
+    only Phuoc's checker, ``python -m aitra.data.splits.labeled_tsv <file>``, passes it.
     """
     from aitra.data.splits import labeled_tsv as lt
     from aitra.data.splits.label_dsl import parse_label
@@ -243,8 +245,10 @@ def check_sentences_tsv(path: Path) -> tuple[int, list[tuple[str, str]]]:
         rid = row[0].strip() if row and row[0].strip() else f"line {lineno}"
         try:
             ls = lt._parse_row(row)
-        except (lt.LabelError, ValueError):
-            problems.append((rid, "label or items cannot be parsed (run S3's checker on this row)"))
+        except (lt.LabelError, ValueError) as e:
+            problems.append((rid, f"label or items cannot be parsed: {e}" if detail else
+                             "label or items cannot be parsed; run `python -m aitra.data.splits.labeled_tsv "
+                             "<file>` for details"))
             continue
         if ls.id in seen:
             problems.append((rid, "duplicate id"))
