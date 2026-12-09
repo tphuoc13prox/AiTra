@@ -412,3 +412,17 @@ def test_phuoc_checker_shows_label_errors_and_hash_does_not(tmp_path, capsys):
     assert "row s2: label or items cannot be parsed; run `python -m aitra.data.splits.labeled_tsv" in hashed
     assert "row s3:" in hashed
     assert "out of range" not in hashed and "Khôi" not in hashed and "Phước" not in hashed and "bí mật" not in hashed
+
+
+def test_runner_gate3_load_error_does_not_quote_the_label(tmp_path):
+    pytest.importorskip("aitra.data.splits.labeled_tsv")
+    tsv = tmp_path / "sent.tsv"
+    _tsv(tsv, [["s1", "Phở bò", "câu bí mật", "1=Phước,Khôi; nguoi=Phước,Nam"]])
+    pred = tmp_path / "p"
+    pred.mkdir()
+    with pytest.raises(SystemExit) as exc:
+        main(["parser", "--name", "x", "--gold", str(tsv), "--system", f"m={pred}", "--out",
+              str(tmp_path / "r.json"), "--B", "50"], look_log=tmp_path / "l.csv", real_dir=tmp_path / "no")
+    msg = str(exc.value)
+    assert "does not load" in msg and "Khôi" not in msg and "Phước" not in msg
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__  # no chained traceback text

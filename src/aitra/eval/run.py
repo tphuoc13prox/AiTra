@@ -220,7 +220,12 @@ def load_sentences_tsv(path: Path) -> dict[str, Any]:
         from aitra.data.splits.labeled_tsv import load_labeled_tsv
     except ImportError as e:  # S3's branch not merged yet
         raise SystemExit("reading the Gate 3 TSV needs aitra.data.splits.labeled_tsv (S3)") from e
-    return {r.id: (r.label, list(r.quantities)) for r in load_labeled_tsv(path)}
+    try:
+        rows = load_labeled_tsv(path)
+    except ValueError:  # LabelError included; its text may quote names, so it is not shown
+        raise SystemExit("the Gate 3 TSV does not load; Phuoc runs `python -m aitra.data.splits.labeled_tsv "
+                         "<file>` to see why") from None
+    return {r.id: (r.label, list(r.quantities)) for r in rows}
 
 
 def check_sentences_tsv(path: Path, detail: bool = False) -> tuple[int, list[tuple[str, str]]]:
