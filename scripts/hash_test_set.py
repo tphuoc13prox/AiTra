@@ -28,6 +28,7 @@ MANIFEST_DIR = RESULTS_DIR / "test-set"
 SEEN_LIST = "seen_by_claude.txt"
 SMALL_SET = 30
 SMALL_SENTENCES = 100
+E2E_TARGET = 20  # bills with a sentence and split; the 18 Dec e2e eval uses only these
 DESCRIPTIVE_MIN_N = 10  # a source with fewer scored receipts is descriptive only (ADR-0003 1a)
 
 
@@ -148,9 +149,16 @@ def warnings(manifest: dict, subdirs: list[str]) -> list[str]:
     out = []
     if "labels" in subdirs and c["scored"] < SMALL_SET:
         out.append(f"WARNING: only {c['scored']} scored receipts (< {SMALL_SET}): flag the small-test-set risk")
-    if "labels" in subdirs and c["scored_without_split"]:
-        out.append(f"WARNING: {c['scored_without_split']} scored receipts have no sentence/split; Gate 2 does not "
-                   f"need them, the end-to-end eval (18 Dec) does{_ids(manifest, 'scored_without_split')}")
+    if "labels" in subdirs:
+        with_split = c["scored"] - c["scored_without_split"]
+        out.append(f"E2E: {with_split} of {c['scored']} scored bills have a sentence and split; the end-to-end "
+                   f"eval (18 Dec) uses only these (target >= {E2E_TARGET})")
+        if c["scored_without_split"]:
+            out.append(f"WARNING: {c['scored_without_split']} scored receipts have no sentence/split (not needed "
+                       f"for Gate 2; left out of the e2e eval){_ids(manifest, 'scored_without_split')}")
+        if with_split < E2E_TARGET:
+            out.append(f"WARNING: only {with_split} bills with a sentence (< {E2E_TARGET}): add sentences in the "
+                       "labeler before the hash if there is time")
     if "sentences" in subdirs and c["sentence_rows"] < SMALL_SENTENCES:
         out.append(f"WARNING: only {c['sentence_rows']} test sentences (< {SMALL_SENTENCES}): tell the coordinator")
     if "labels" in subdirs:

@@ -167,3 +167,55 @@ def test_audit_resumes_and_summary_has_no_sentences(tmp_path, capsys):
     assert (s["right"], s["wrong"], s["passed"]) == (49, 1, True)
     text = json.dumps(s, ensure_ascii=False)
     assert "câu bí mật" not in text and "món 2 sai" not in text
+
+
+def test_runner_requires_predict_looks(tmp_path):
+    from aitra.eval.manifest import build_manifest
+    from aitra.eval.run import main
+
+    real = tmp_path / "real"
+    _real(real, n=3)
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps(build_manifest(real, "A")), encoding="utf-8")
+    g2 = real / "predictions" / "gate2"
+    for d in ("ft", "zs"):
+        (g2 / d).mkdir(parents=True)
+    log = tmp_path / "looks.csv"
+    args = ["reader", "--name", "g2", "--gold", str(real / "labels"), "--system", f"finetuned={g2 / 'ft'}",
+            "--baseline", f"zeroshot={g2 / 'zs'}", "--gate", "gate2", "--who", "S1+S5", "--manifest", str(man),
+            "--out", str(tmp_path / "r.json"), "--B", "50", "--look-log", str(log), "--require-predict-looks"]
+    looklog_main(["--who", "S1", "--gate", "gate2", "--what", "predict:reader finetuned", "--look-log", str(log)])
+    looklog_main(["--who", "S1", "--gate", "gate1", "--what", "predict:reader zeroshot", "--look-log", str(log)])
+    looklog_main(["--who", "S1", "--gate", "gate2", "--what", "predict:reader zeroshot2", "--look-log", str(log)])
+    with pytest.raises(SystemExit, match="for: zeroshot"):
+        main(args, real_dir=real)
+    assert not (tmp_path / "r.json").exists() and len(read_looks(log)) == 3  # nothing scored, nothing logged
+    looklog_main(["--who", "S1", "--gate", "gate2", "--what", "predict:reader zeroshot", "--look-log", str(log)])
+    main(args, real_dir=real)
+    assert read_looks(log)[-1]["what"].startswith("eval:reader")
+
+
+def test_check_prints_bills_with_sentences(tmp_path, capsys):
+    real = tmp_path / "real"
+    _real(real, n=3)
+    rec = LabelRecord.model_validate_json((real / "labels" / "r2.json").read_text(encoding="utf-8"))
+    (real / "labels" / "r2.json").write_text(rec.model_copy(update={"split": None, "sentence": ""}).model_dump_json(),
+                                             encoding="utf-8")
+    assert hash_test_set.main(["--root", str(real), "--batch", "A", "--check"]) == 0
+    shown = capsys.readouterr().out
+    assert "E2E: 2 of 3 scored bills have a sentence and split" in shown
+    assert "only 2 bills with a sentence (< 20)" in shown and "r2" in shown
+
+
+def test_e2e_uses_only_bills_with_a_sentence(tmp_path):
+    from aitra.eval.run import load_gold
+
+    real = tmp_path / "real"
+    _real(real, n=3)
+    rec = LabelRecord.model_validate_json((real / "labels" / "r1.json").read_text(encoding="utf-8"))
+    (real / "labels" / "r1.json").write_text(rec.model_copy(update={"split": None, "sentence": ""}).model_dump_json(),
+                                             encoding="utf-8")
+    meta, sources = {}, {}
+    gold = load_gold("e2e", real / "labels", ["r0", "r1", "r2"], sources, meta)
+    assert sorted(gold) == ["r0", "r2"] and sorted(sources) == ["r0", "r2"]
+    assert meta["e2e_left_out_no_sentence"] == ["r1"]

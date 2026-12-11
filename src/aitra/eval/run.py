@@ -40,7 +40,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -151,7 +151,8 @@ def load_gold(component: str, path: Path, ids: list[str] | None,
 
     If ``sources`` is a dict, it is filled with id -> source (own/web) where the gold carries one.
     If ``meta`` is a dict and e2e gold is computed from labels, ``meta["e2e_gold"]`` gets the
-    calculator info.
+    calculator info, and ``meta["e2e_left_out_no_sentence"]`` the ids of bills left out because
+    their label has no sentence or split (the e2e eval uses only bills with both).
     """
     sources = {} if sources is None else sources
     meta = {} if meta is None else meta
@@ -174,6 +175,11 @@ def load_gold(component: str, path: Path, ids: list[str] | None,
                 continue
             sources[i] = lab.source
             if component == "e2e":
+                if lab.receipt is not None and (lab.split is None or not lab.sentence):
+                    # the e2e eval uses only bills with a sentence and split; n is reported (ADR-0003 section 7)
+                    meta.setdefault("e2e_left_out_no_sentence", []).append(i)
+                    sources.pop(i, None)
+                    continue
                 out[i] = gold_amounts(i, lab)
                 meta.setdefault("e2e_gold", calculator_info())
             elif component == "reader":
@@ -403,6 +409,12 @@ def _relpath(p: Path) -> str:
         return Path(p).as_posix()
 
 
+def missing_predict_looks(component: str, gate: str, names: Sequence[str], look_log: Path) -> list[str]:
+    """Names with no look-log row ``predict:<component> <name>`` for ``gate`` (ADR-0003 section 5)."""
+    logged = {tuple(r["what"].split()[:2]) for r in previous_runs(gate, f"predict:{component} ", look_log)}
+    return [n for n in names if (f"predict:{component}", n) not in logged]
+
+
 def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Path = REAL_DIR) -> dict:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("component", choices=["reader", "parser", "e2e"])
@@ -420,6 +432,9 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
     real.add_argument("--rerun-reason", help="only for a crash or wrong path before any metric was seen")
     real.add_argument("--look-log", type=Path, help="look log CSV (default results/test-set-looks.csv; "
                                                    "a dry run on fake data points it elsewhere)")
+    real.add_argument("--require-predict-looks", action="store_true",
+                      help="refuse unless the look log has a 'predict:<component> <name>' row for this gate for "
+                           "every system and baseline (for prediction scripts that do not log themselves)")
     args = ap.parse_args(argv)
     look_log = args.look_log or look_log
 
@@ -440,6 +455,15 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
                              "the real set is run once per gate (use --rerun-reason only after a crash)")
         if out_path.exists():
             raise SystemExit(f"{out_path} exists; real-set results are never overwritten")
+        if args.require_predict_looks:
+            missing = missing_predict_looks(args.component, args.gate, [sys_name] + [n for n, _ in baselines],
+                                            look_log)
+            if missing:
+                raise SystemExit(
+                    f"look log {look_log} has no row 'predict:{args.component} <name>' for {args.gate} for: "
+                    f"{', '.join(missing)}. Each prediction run on the real set is logged before it starts "
+                    "(python -m aitra.eval.looklog). If a run was not logged, add its row now with "
+                    "--result 'logged late' and tell the coordinator; nothing was scored.")
         manifest = load_manifest(args.manifest)
         problems = verify_manifest(manifest)
         if problems:
@@ -476,6 +500,8 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
         "real_test_set": is_real,
         "manifest": manifest_info,
         "n_units": len(gold),
+        **({"left_out_no_sentence": len(gold_meta["e2e_left_out_no_sentence"])}
+           if "e2e_left_out_no_sentence" in gold_meta else {}),
         "primary_metric": primary,
         "candidate": sys_name,
         "systems": {n: summarize(args.component, s, args.B, args.seed) for n, s in scored.items()},
@@ -509,6 +535,8 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
 def _print_summary(result: dict, out_path: Path) -> None:
     p = result["primary_metric"]
     print(f"{result['component']} n={result['n_units']} -> {out_path}")
+    if "left_out_no_sentence" in result:
+        print(f"  left out (no sentence/split in the label): {result['left_out_no_sentence']} bills")
     for name, m in result["systems"].items():
         v = m[p]
         print(f"  {name:>14}: {p} = {v['value']:.3f} [{v['ci_low']:.3f}, {v['ci_high']:.3f}]")
