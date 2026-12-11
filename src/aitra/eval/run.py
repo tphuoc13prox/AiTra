@@ -418,7 +418,10 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
     real.add_argument("--who", help="who runs it, e.g. 'S1+S5'")
     real.add_argument("--manifest", type=Path, help="results/test-set/manifest-<batch>.json")
     real.add_argument("--rerun-reason", help="only for a crash or wrong path before any metric was seen")
+    real.add_argument("--look-log", type=Path, help="look log CSV (default results/test-set-looks.csv; "
+                                                   "a dry run on fake data points it elsewhere)")
     args = ap.parse_args(argv)
+    look_log = args.look_log or look_log
 
     (sys_name, sys_path), = _named([args.system], "--system")
     baselines = _named(args.baseline, "--baseline")

@@ -10,7 +10,9 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from aitra.eval.labels import IMAGE_EXTS, SOURCES
+from pydantic import ValidationError
+
+from aitra.eval.labels import IMAGE_EXTS, SOURCES, LabelRecord
 
 MANIFEST_FORMAT = "aitra-test-manifest/1"
 
@@ -31,12 +33,17 @@ def _list_digest(files: list[dict]) -> str:
 
 
 def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images", "labels"),
-                   exclude: set[str] | None = None, known_sha256: set[str] | None = None) -> dict:
+                   exclude: set[str] | None = None, known_sha256: set[str] | None = None,
+                   seen_by_claude: set[str] | None = None) -> dict:
     """Hash every file under ``root/<subdir>``, skipping relative paths in ``exclude``.
 
     Each image entry carries the ``source`` (own/web) from its label (ADR-0003 1a). ``known_sha256``
     holds image hashes of earlier batches, so a re-downloaded duplicate is counted.
+    ``seen_by_claude`` holds stems a Claude session has seen; any of them still scored is listed
+    in ``scored_seen_by_claude`` (they are not eligible, ADR-0003 1a).
+    Labels are validated against ``aitra-label/1``; nothing of their content is copied.
     """
+    seen_by_claude = seen_by_claude or set()
     root = Path(root)
     exclude = exclude or set()
     known_sha256 = known_sha256 or set()
@@ -54,7 +61,7 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
                    if e["path"].startswith("images/") and Path(e["path"]).suffix.lower() in IMAGE_EXTS}
     label_paths = {Path(e["path"]).stem: root / e["path"] for e in files
                    if e["path"].startswith("labels/") and e["path"].endswith(".json")}
-    excluded, ids, unreadable = [], [], []
+    excluded, ids, unreadable, invalid, no_receipt, no_split = [], [], [], [], [], []
     sources: dict[str, str | None] = {}
     for stem in sorted(image_stems & set(label_paths)):
         try:
@@ -62,18 +69,34 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
         except (OSError, json.JSONDecodeError):
             unreadable.append(stem)
             continue
-        sources[stem] = rec.get("source") if rec.get("source") in SOURCES else None
-        (excluded if rec.get("exclude") else ids).append(stem)
+        try:
+            lab = LabelRecord.model_validate(rec)
+        except ValidationError:
+            invalid.append(stem)
+            continue
+        sources[stem] = lab.source if lab.source in SOURCES else None
+        if lab.exclude:
+            excluded.append(stem)
+            continue
+        ids.append(stem)
+        if lab.receipt is None:
+            no_receipt.append(stem)
+        if lab.split is None or not lab.sentence:
+            no_split.append(stem)
     for e in files:
         if e["path"].startswith("images/") and sources.get(Path(e["path"]).stem):
             e["source"] = sources[Path(e["path"]).stem]
 
-    seen_sha = set(known_sha256)
-    duplicates = 0  # identical image bytes, within this batch or against earlier batches
+    first: dict[str, str] = {h: "an earlier batch" for h in known_sha256}
+    duplicate_stems = []  # identical image bytes, within this batch or against earlier batches
     for e in files:
         if e["path"].startswith("images/") and Path(e["path"]).suffix.lower() in IMAGE_EXTS:
-            duplicates += e["sha256"] in seen_sha
-            seen_sha.add(e["sha256"])
+            stem = Path(e["path"]).stem
+            if e["sha256"] in first:
+                duplicate_stems.append(f"{stem} (same as {first[e['sha256']]})")
+            else:
+                first[e["sha256"]] = stem
+    duplicates = len(duplicate_stems)
 
     sentence_rows = 0  # Gate 3 TSV: data rows (header and blank lines not counted); content not read
     for e in files:
@@ -96,6 +119,10 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
             "images_without_label": len(image_stems - set(label_paths)),
             "labels_without_image": len(set(label_paths) - image_stems),
             "unreadable_labels": len(unreadable),
+            "invalid_labels": len(invalid),
+            "scored_without_receipt": len(no_receipt),
+            "scored_without_split": len(no_split),
+            "scored_seen_by_claude": sum(i in seen_by_claude for i in ids),
             "sentence_rows": sentence_rows,
             "scored_own": sum(sources[i] == "own" for i in ids),
             "scored_web": sum(sources[i] == "web" for i in ids),
@@ -106,6 +133,16 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
         "sources": {i: sources[i] for i in ids},  # source per scored id: no URLs, no names
         "excluded": excluded,
         "unreadable_labels": unreadable,
+        "invalid_labels": invalid,
+        "problem_ids": {  # file stems only, so Phuoc knows which file to fix
+            "images_without_label": sorted(image_stems - set(label_paths)),
+            "labels_without_image": sorted(set(label_paths) - image_stems),
+            "duplicate_images": duplicate_stems,
+            "scored_source_missing": [i for i in ids if sources[i] is None],
+            "scored_without_receipt": no_receipt,
+            "scored_without_split": no_split,
+            "scored_seen_by_claude": [i for i in ids if i in seen_by_claude],
+        },
         "list_sha256": _list_digest(files),
         "files": files,
     }
