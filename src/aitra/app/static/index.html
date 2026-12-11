@@ -111,6 +111,7 @@
 
   <section class="card hidden" id="step-receipt">
     <h2>2 · Kiểm tra hóa đơn</h2>
+    <div class="meta" id="read-info"></div>
     <div id="check-banner"></div>
     <div id="suggest" class="suggest hidden"></div>
     <table>
@@ -196,7 +197,7 @@ $("read-btn").addEventListener("click", async () => {
     const fd = new FormData();
     fd.append("image", state.file);
     const r = await api("/api/read", { method: "POST", body: fd });
-    loadReceipt(r.receipt, r.check);
+    loadReceipt(r.receipt, r.check, engineLine("Đọc bởi", r));
   } catch (e) {
     $("step-receipt").classList.remove("hidden");
     showError($("check-banner"), e.message);
@@ -205,13 +206,24 @@ $("read-btn").addEventListener("click", async () => {
 
 $("demo-btn").addEventListener("click", async () => {
   const r = await api(`/api/demo/${encodeURIComponent($("demo").value)}`);
-  loadReceipt(r.receipt, r.check);
+  loadReceipt(r.receipt, r.check, null);
 });
 
 // ---------------------------------------------------------------- step 2
-function loadReceipt(receipt, check) {
+// "Đọc bởi ocr (vlm lỗi) · 1.234 ms" — which engine answered, and any engine that failed first.
+function engineLine(label, r) {
+  const failed = (r.attempts || []).filter((a) => !a.ok).map((a) => a.engine);
+  const ms = Object.entries(r.timings_ms || {}).filter(([k, v]) => k !== "load" && v > 0)
+    .map(([, v]) => v).reduce((a, b) => a + b, 0);
+  return `${label} ${tag(r.engine)}` + (failed.length ? ` (dự phòng: ${failed.map(tag).join(", ")} lỗi)` : "")
+    + ` · ${Math.round(ms)} ms` + (r.timings_ms?.load ? ` (nạp model ${Math.round(r.timings_ms.load)} ms)` : "");
+}
+const tag = (n) => (n === "stub" ? "mẫu (stub)" : n.includes(":") ? n.split(":")[0].split(".").pop() : n);
+
+function loadReceipt(receipt, check, readInfo) {
   state.receipt = receipt;
   state.check = check;
+  $("read-info").textContent = readInfo || "";
   $("step-receipt").classList.remove("hidden");
   $("step-sentence").classList.remove("hidden");
   $("step-result").classList.add("hidden");
@@ -252,8 +264,10 @@ function renderCheck() {
   const parts = [];
   if (c.subtotal_diff !== null && Math.abs(c.subtotal_diff) > c.tolerance) parts.push(`tạm tính lệch ${vnd(c.subtotal_diff)}`);
   if (Math.abs(c.total_diff) > c.tolerance) parts.push(`tổng cộng lệch ${vnd(c.total_diff)}`);
-  banner.replaceChildren(h("div", { class: "banner warn" }, `⚠ Hóa đơn chưa khớp: ${parts.join(", ")}. Hãy sửa dòng bị đọc sai.`));
   const top = c.suspects[0];
+  const advice = top && top.full_fix ? "Hãy sửa dòng bị đọc sai."
+    : "Nhiều chỗ có thể bị đọc sai: hãy so từng dòng với ảnh, hoặc chụp lại ảnh rõ hơn.";
+  banner.replaceChildren(h("div", { class: "banner warn" }, `⚠ Hóa đơn chưa khớp: ${parts.join(", ")}. ${advice}`));
   if (!top) { sug.classList.add("hidden"); return; }
   const others = c.suspects.slice(1, 3);
   sug.replaceChildren(
@@ -360,6 +374,7 @@ function renderResult(r) {
     ...people,
     h("div", { class: "meta" }, `Tổng hóa đơn ${vnd(res.total)} · làm tròn ${diff >= 0 ? "+" : "−"}${vnd(Math.abs(diff))}`),
     h("div", { class: "meta" }, understood),
+    h("div", { class: "meta" }, engineLine("Hiểu câu bởi", r)),
   ];
   $("result").replaceChildren(...nodes.filter(Boolean));
 }
@@ -368,8 +383,8 @@ function renderResult(r) {
 (async () => {
   try {
     const hlth = await api("/api/health");
-    const tag = (n) => (n === "stub" ? "mẫu (stub)" : n.split(":")[0].split(".").pop());
-    $("engines").textContent = `đọc: ${tag(hlth.reader)} · hiểu câu: ${tag(hlth.parser)}`;
+    const chain = (es) => es.map((e) => tag(e.name)).join(" → ");
+    $("engines").textContent = `đọc: ${chain(hlth.readers)} · hiểu câu: ${chain(hlth.parsers)}`;
     const demos = await api("/api/demo");
     $("demo").replaceChildren(...demos.map((d) => h("option", { value: d.name }, d.label)));
   } catch (e) {

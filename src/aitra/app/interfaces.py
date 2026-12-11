@@ -1,25 +1,29 @@
-"""The two model interfaces the app depends on, and how to pick an implementation.
+"""The two engine interfaces the app depends on, and how to pick implementations.
 
-- S1 (reader) provides ``read_receipt(image_path: Path) -> Receipt``.
-- S3 (split parser) provides ``parse_split(sentence: str, items: list[LineItem]) -> SplitInstruction``.
+- Reader: ``read_receipt(image_path: Path) -> Receipt``
+- Split parser: ``parse_split(sentence: str, items: list[LineItem]) -> SplitInstruction``
 
-The app finds them through environment variables holding ``package.module:function`` paths:
+Each is chosen by an environment variable holding a comma-separated chain, primary first; an
+entry is an alias or a ``package.module:function`` path:
 
-    AITRA_READER=aitra.reader.infer:read_receipt
-    AITRA_PARSER=aitra.parser.infer:parse_split
+    AITRA_READER=vlm,ocr        # fine-tuned VLM, OCR+regex if it fails      (default: stub)
+    AITRA_PARSER=llm            # fine-tuned parser; rules are always the last fallback (default: rules)
+    AITRA_GPU_BUDGET_GIB=4.5    # planned GPU memory for loaded models (see aitra.app.models)
 
-Unset (or ``stub``) means the stubs in ``aitra.app.stubs``. Implementations may raise
-``ReadError`` / ``ParseError`` with a message for the user (Vietnamese).
+Aliases: readers ``stub``, ``ocr``, ``vlm``; parsers ``stub``, ``rules``, ``llm``.
+Implementations may raise ``ReadError`` / ``ParseError`` with a message for the user (Vietnamese).
+Any other exception, or a result that is not a valid Receipt / SplitInstruction, makes the app
+try the next engine in the chain (``aitra.app.pipeline``).
 """
 
 from __future__ import annotations
 
-import importlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Protocol
 
+from aitra.app.models import DEFAULT_GPU_BUDGET_GIB, Engine, ModelManager
 from aitra.schema import LineItem, Receipt, SplitInstruction
 
 
@@ -39,29 +43,51 @@ class ParseSplit(Protocol):
     def __call__(self, sentence: str, items: list[LineItem]) -> SplitInstruction: ...
 
 
-@dataclass(frozen=True)
+READER_ALIASES = {
+    "stub": "aitra.app.stubs:read_receipt",
+    "ocr": "aitra.app.engines:ocr_regex_reader",  # S1's OCR+regex baseline (aitra.reader.ocr_regex)
+    "vlm": "aitra.reader.infer:read_receipt",  # S1's fine-tuned Qwen2-VL reader
+}
+PARSER_ALIASES = {
+    "stub": "aitra.app.stubs:parse_split",
+    "rules": "aitra.app.engines:rules_parser",  # frozen keyword rules (aitra.parser.rules)
+    "llm": "aitra.parser.infer:parse_split",  # S3's fine-tuned Qwen3-1.7B parser (not on main yet)
+}
+FALLBACK_PARSER = "rules"
+
+
+@dataclass
 class Engines:
-    read_receipt: ReadReceipt
-    parse_split: ParseSplit
-    reader_name: str
-    parser_name: str
+    readers: list[Engine]
+    parsers: list[Engine]
+    models: ModelManager = field(default_factory=ModelManager)
+
+    @classmethod
+    def of(cls, read_receipt: ReadReceipt, parse_split: ParseSplit,
+           reader_name: str = "reader", parser_name: str = "parser") -> "Engines":
+        """One reader and one parser given as plain functions (tests, scripts)."""
+        return cls([Engine(reader_name, fn=read_receipt)], [Engine(parser_name, fn=parse_split)])
+
+    @property
+    def reader_name(self) -> str:
+        return self.readers[0].name
+
+    @property
+    def parser_name(self) -> str:
+        return self.parsers[0].name
 
 
-def _load(spec: str) -> Callable:
-    module, _, attr = spec.partition(":")
-    if not module or not attr:
-        raise ValueError(f"expected 'package.module:function', got {spec!r}")
-    return getattr(importlib.import_module(module), attr)
+def _chain(value: str, aliases: dict[str, str], always_last: str | None = None) -> list[Engine]:
+    names = [v.strip() for v in value.split(",") if v.strip()]
+    if not names:
+        raise ValueError("empty engine list")
+    if always_last and always_last not in names and aliases[always_last] not in names:
+        names.append(always_last)
+    return [Engine(n, spec=aliases.get(n, n)) for n in dict.fromkeys(names)]
 
 
 def engines_from_env() -> Engines:
-    from aitra.app import stubs
-
-    reader_spec = os.environ.get("AITRA_READER", "stub")
-    parser_spec = os.environ.get("AITRA_PARSER", "stub")
-    return Engines(
-        read_receipt=stubs.read_receipt if reader_spec == "stub" else _load(reader_spec),
-        parse_split=stubs.parse_split if parser_spec == "stub" else _load(parser_spec),
-        reader_name=reader_spec,
-        parser_name=parser_spec,
-    )
+    readers = _chain(os.environ.get("AITRA_READER", "stub"), READER_ALIASES)
+    parsers = _chain(os.environ.get("AITRA_PARSER", FALLBACK_PARSER), PARSER_ALIASES, always_last=FALLBACK_PARSER)
+    budget = float(os.environ.get("AITRA_GPU_BUDGET_GIB", DEFAULT_GPU_BUDGET_GIB))
+    return Engines(readers, parsers, ModelManager(budget))

@@ -31,7 +31,8 @@ def main() -> None:
 
     app = create_app()
     eng = app.state.engines
-    print(f"AiTra  reader={eng.reader_name}  parser={eng.parser_name}")
+    chain = lambda es: " -> ".join(e.name for e in es)  # noqa: E731
+    print(f"AiTra  reader: {chain(eng.readers)}  parser: {chain(eng.parsers)}  GPU budget {eng.models.budget_gib:g} GiB")
     print(f"  Trên laptop:     http://127.0.0.1:{args.port}")
     if args.host == "0.0.0.0":
         for a in lan_addresses():
