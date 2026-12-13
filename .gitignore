@@ -232,3 +232,7 @@ outputs/
 
 # Claude Code project instructions (local only)
 CLAUDE.md
+
+# Internal notes and run outputs (local only)
+/docs/
+/results/
