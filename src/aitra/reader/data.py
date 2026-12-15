@@ -19,8 +19,12 @@ from aitra.reader.prompt import MAX_TARGET_TOKENS, format_target, user_text
 from aitra.schema import Receipt
 
 SYN_V1 = SYNTHETIC_DIR / "receipts" / "v1"
+SYN_V2 = SYNTHETIC_DIR / "receipts" / "v2"
 READER_DIR = DATA_ROOT / "reader"
 DEV_GOLD = READER_DIR / "synthetic-v1-dev-gold.jsonl"
+DEV_GOLD_V2 = READER_DIR / "synthetic-v2-dev-gold.jsonl"
+DATASETS = {"v1": SYN_V1, "v2": SYN_V2}
+DEV_GOLDS = {"v1": DEV_GOLD, "v2": DEV_GOLD_V2}
 
 MIN_PIXELS = 256 * 28 * 28
 
@@ -30,16 +34,44 @@ class Sample:
     id: str
     image_path: Path
     receipt: Receipt | None
+    noise_level: str | None = None  # S2 meta.noise.level: none / light / heavy (v1, v2), photo (v2)
+
+
+def noise_levels(root: Path) -> dict[str, str]:
+    """id -> S2 ``meta.noise.level`` from ``meta.jsonl`` (empty if the file is missing)."""
+    meta = root / "meta.jsonl"
+    if not meta.exists():
+        return {}
+    out = {}
+    for line in meta.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            m = json.loads(line)
+            out[m["id"]] = (m.get("noise") or {}).get("level")
+    return out
 
 
 def load_split(split: str, root: Path = SYN_V1) -> list[Sample]:
     """Samples of an S2 split ("train" or "dev"), in split-file order."""
     ids = [line.strip() for line in (root / "splits" / f"{split}.txt").read_text(encoding="utf-8").splitlines()
            if line.strip()]
+    levels = noise_levels(root)
     out = []
     for i in ids:
         lab = json.loads((root / "labels" / f"{i}.json").read_text(encoding="utf-8"))
-        out.append(Sample(i, root / "images" / f"{i}.jpg", Receipt.model_validate(lab)))
+        out.append(Sample(i, root / "images" / f"{i}.jpg", Receipt.model_validate(lab), levels.get(i)))
+    return out
+
+
+def training_pool(parts: list[dict[str, Any]]) -> list[Sample]:
+    """The training samples named by config ``data.train``: per part, an S2 split, optionally a seeded
+    random subset of ``n`` samples (``random.Random(sample_seed).sample``). Parts are concatenated."""
+    out: list[Sample] = []
+    for part in parts:
+        samples = load_split(part["split"], DATASETS[part["dataset"]])
+        n = part.get("n")
+        if n is not None and n < len(samples):
+            samples = random.Random(part["sample_seed"]).sample(samples, n)
+        out += samples
     return out
 
 
@@ -115,7 +147,13 @@ def frame_receipt(img: Image.Image, rng: random.Random) -> Image.Image:
     return canvas
 
 
-def maybe_frame(img: Image.Image, seed: int, epoch: int, sample_id: str) -> tuple[Image.Image, bool]:
+NO_FRAME_LEVELS = {"photo"}  # v2 photo-style samples are already framed in a scene (coordinator, 2026-12-08)
+
+
+def maybe_frame(img: Image.Image, seed: int, epoch: int, sample_id: str,
+                noise_level: str | None = None) -> tuple[Image.Image, bool]:
+    if noise_level in NO_FRAME_LEVELS:
+        return img, False
     rng = frame_rng(seed, epoch, sample_id)
     if rng.random() < FRAME_P:
         return frame_receipt(img, rng), True
@@ -142,6 +180,25 @@ def prompt_inputs(processor, image: Image.Image, instruction: str, budget: int) 
     text = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
     image_inputs, _ = process_vision_info(msgs)
     return processor(text=[text], images=image_inputs, return_tensors="pt")
+
+
+def prompt_inputs_batch(processor, images: list[Image.Image], instruction: str, budget: int) -> dict[str, Any]:
+    """Several prompts in one batch, left-padded for generation. For one image the tensors are the
+    same as ``prompt_inputs`` (no padding is added)."""
+    from qwen_vl_utils import process_vision_info
+
+    texts, image_inputs = [], []
+    for image in images:
+        msgs = messages(image, instruction, budget)
+        texts.append(processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+        image_inputs += process_vision_info(msgs)[0]
+    tok = processor.tokenizer
+    side = tok.padding_side
+    tok.padding_side = "left"
+    try:
+        return processor(text=texts, images=image_inputs, padding=True, return_tensors="pt")
+    finally:
+        tok.padding_side = side
 
 
 def target_ids(tokenizer, receipt: Receipt) -> list[int]:

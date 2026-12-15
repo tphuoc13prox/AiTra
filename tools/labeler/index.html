@@ -14,7 +14,7 @@
   #list .it { padding:5px 10px; cursor:pointer; display:flex; gap:6px; align-items:center; border-bottom:1px solid #f0f0f0; }
   #list .it.sel { background:#e8f0fb; }
   .dot { width:10px; height:10px; border-radius:50%; flex:none; background:#ccc; }
-  .dot.complete { background:var(--ok);} .dot.partial,.dot.draft { background:#e3a008;} .dot.excluded { background:#999; } .dot.broken { background:var(--err); }
+  .dot.complete { background:var(--ok);} .dot.partial,.dot.draft,.dot.review { background:#e3a008;} .dot.ai_checked { background:var(--acc); } .dot.excluded { background:#999; } .dot.broken { background:var(--err); }
   #viewer { overflow:auto; position:relative; background:#333; }
   #viewer .tools { position:sticky; top:0; z-index:2; display:flex; gap:4px; padding:6px; background:rgba(0,0,0,.5); }
   #viewer .tools button { background:#fff; }
@@ -70,6 +70,11 @@
   <div id="splitsec">
   <h2>Câu chia tiền và cách chia (SplitInstruction)</h2>
   <textarea id="sentence" rows="2" style="width:100%" placeholder="VD: Phước với Khôi chia đôi lẩu, bia của Nam, Khôi bao trà đá"></textarea>
+  <label class="f">Người viết câu<select id="sentence_by">
+    <option value="">— chưa chọn —</option>
+    <option value="author">Phuoc tự viết</option>
+    <option value="ai">AI nháp (kể cả khi Phuoc sửa)</option></select></label>
+  <div class="hint">Nếu Phuoc bỏ câu AI và tự viết câu khác, đổi sang "Phuoc tự viết". Chỉ sửa vài chữ thì giữ "AI nháp".</div>
   <label class="f">Người (cách nhau bằng dấu phẩy)<input id="people" placeholder="Phước, Khôi, Nam"></label>
   <div class="hint">Tick người dùng món. Món không tick ai thì chia cho nhóm "mặc định" bên dưới. Ô số nhỏ = tỉ lệ (VD 2 lon vs 1 lon). Tick cột "theo SL" khi số là số lượng tuyệt đối trên dòng đó (VD Phước 2 trên 3 bia): phần còn lại chia cho nhóm mặc định.</div>
   <table id="matrix"></table>
@@ -84,8 +89,9 @@
   <label class="f">Nguồn<select id="source">
     <option value="">— chưa chọn —</option>
     <option value="own">Tự chụp (own)</option>
-    <option value="web">Tải từ Pinterest (web)</option></select></label>
-  <label class="f">Link pin<input id="source_url" placeholder="chỉ lưu trong file nhãn ở real\, không vào git"></label>
+    <option value="friend">Bạn bè, người nhà chụp (friend)</option>
+    <option value="web">Từ trang web công khai (web)</option></select></label>
+  <label class="f">Link trang<input id="source_url" placeholder="chỉ lưu trong file nhãn ở real\, không vào git"></label>
   </div>
 
   <h2>Khác</h2>
@@ -135,9 +141,11 @@ async function loadState(keep) {
     (st.duplicates.length ? `<br><span class="err">Trùng tên: ${esc(st.duplicates.join(", "))}</span>` : "");
   $("splitsec").style.display = CFG.receipt_only ? "none" : "";
   $("sourcesec").style.display = CFG.receipt_only ? "none" : "";
-  const done = IMAGES.filter(i => i.status === "complete" || i.status === "excluded").length;
+  const done = IMAGES.filter(i => !i.todo).length;
+  const dot = i => i.status === "partial" && !i.todo ? "complete" : i.status;  // checked, no sentence needed
+  const tag = {review: ' <span class="warn">chờ duyệt</span>', ai_checked: ' <span class="hint">AI đọc 2 lần khớp</span>'};
   $("items-list").innerHTML = `<div class="cfg">${done}/${IMAGES.length} xong</div>` + IMAGES.map(i =>
-    `<div class="it ${i.stem === cur ? "sel" : ""}" onclick="openImg('${esc(i.stem)}')"><span class="dot ${i.status}"></span>${esc(i.name)}${i.locked ? " 🔒" : ""}</div>`).join("");
+    `<div class="it ${i.stem === cur ? "sel" : ""}" onclick="openImg('${esc(i.stem)}')"><span class="dot ${dot(i)}"></span>${esc(i.name)}${tag[i.status] || ""}${i.locked ? " 🔒" : ""}</div>`).join("");
   if (!keep && IMAGES.length && !cur) openImg(IMAGES[0].stem);
 }
 
@@ -148,7 +156,9 @@ async function openImg(stem) {
   locked = res.locked;
   $("lock").style.display = locked ? "block" : "none";
   fromRecord(res.record);
-  $("title").textContent = stem + (res.source === "draft" ? " (bản nháp)" : res.source === "new" ? " (mới)" : "");
+  $("title").textContent = stem + (res.source === "draft" ? " (bản nháp)" : res.source === "new" ? " (mới)" :
+    res.record?.labeler === "ai-draft" ? " (AI nháp, chờ duyệt: kiểm rồi bấm Lưu)" :
+    res.record?.labeler === "ai-checked" ? " (AI đọc 2 lần khớp, Phuoc chưa kiểm)" : "");
   $("img").onload = fit;
   $("img").src = "/image?stem=" + encodeURIComponent(stem) + "&t=" + Date.now();
   $("msgs").innerHTML = ""; $("status").textContent = "";
@@ -164,7 +174,7 @@ function fromRecord(rec) {
   v("discount", r?.discount || ""); v("service_fee", r?.service_fee || ""); v("vat", r?.vat || "");
   $("vat_included").checked = !!r?.vat_included;
   if (r?.items?.length) S.items = r.items.map(it => ({name: it.name, quantity: String(it.quantity).replace(".", ","), unit_price: it.unit_price ?? "", amount: it.amount ?? ""}));
-  $("sentence").value = rec?.sentence ?? "";
+  $("sentence").value = rec?.sentence ?? ""; v("sentence_by", rec?.sentence_by);
   const sp = rec?.split;
   if (sp) {
     S.people = sp.people.slice();
@@ -274,8 +284,13 @@ $("people").onchange = () => {
   S.treats = S.treats.filter(t => P.includes(t.payer)); S.treats.forEach(t => t.covers = t.covers.filter(p => P.includes(p)));
   dirty = true; renderSplit();
 };
-["merchant","subtotal","discount","service_fee","vat","vat_included","total","sentence","exclude","exclude_reason","notes","source","source_url"].forEach(id => {
+["merchant","subtotal","discount","service_fee","vat","vat_included","total","sentence","sentence_by","exclude","exclude_reason","notes","source","source_url"].forEach(id => {
   $(id).addEventListener("input", () => { dirty = true; renderSum(); }); $(id).addEventListener("change", renderSum);
+});
+
+$("sentence").addEventListener("input", () => {  // typed here into an empty box = written by Phuoc
+  if (!$("sentence").value.trim()) $("sentence_by").value = "";
+  else if (!$("sentence_by").value) $("sentence_by").value = "author";
 });
 
 function toRecord() {
@@ -304,6 +319,7 @@ function toRecord() {
     split = {people: S.people, assignments, default_people: S.defaults ? S.people.filter(p => S.defaults.has(p)) : null, treats};
   }
   return {receipt, sentence: $("sentence").value.trim() || null, split,
+          sentence_by: ($("sentence").value.trim() && $("sentence_by").value) || null,
           exclude: $("exclude").checked, exclude_reason: $("exclude_reason").value.trim() || null,
           notes: $("notes").value.trim(), labeler: CFG.labeler,
           source: $("source").value || null,
@@ -326,13 +342,13 @@ async function save(next) {
   const noSource = !CFG.receipt_only && !$("exclude").checked && !$("source").value;
   $("status").innerHTML = `<span class="okm">Đã lưu ${new Date().toLocaleTimeString("vi-VN")}</span>` +
     (nw ? ` · <span class="warn">${nw} cảnh báo, xem bên dưới</span>` : "") +
-    (noSource ? ` · <span class="err">Chưa chọn Nguồn (own/web): cần có trước khi băm</span>` : "");
+    (noSource ? ` · <span class="err">Chưa chọn Nguồn (own/friend/web): cần có trước khi băm</span>` : "");
   await loadState(true);
   if (next && noSource) { $("source").focus(); return; }  // stay until the source is set
   if (next) {
     const i = IMAGES.findIndex(x => x.stem === cur);
-    const nxt = IMAGES.slice(i + 1).concat(IMAGES.slice(0, i)).find(x => x.status !== "complete" && x.status !== "excluded");
-    if (nxt) openImg(nxt.stem); else $("status").innerHTML += " · Hết ảnh cần gán nhãn 🎉";
+    const nxt = IMAGES.slice(i + 1).concat(IMAGES.slice(0, i)).find(x => x.todo);
+    if (nxt) openImg(nxt.stem); else $("status").innerHTML += " · Hết ảnh chờ Phuoc 🎉";
   }
 }
 

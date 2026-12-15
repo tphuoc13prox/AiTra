@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import statistics
@@ -29,7 +30,7 @@ from aitra.paths import DATA_ROOT
 from aitra.schema import LineItem, Receipt
 
 EASYOCR_DIR = DATA_ROOT / "models" / "easyocr"
-RULE_VERSION = "ocr-regex-v1"
+RULE_VERSION = "ocr-regex-v1.1"  # v1.1: crash fix only, same output wherever v1 did not crash
 RULE_DEV_SEED = 1207
 RULE_DEV_N = 50
 
@@ -41,9 +42,17 @@ RULE_DEV_N = 50
 _OCR = None
 
 
+def pin_cpu() -> None:
+    """Hide all GPUs from this process before torch touches CUDA. The OCR device is pinned to CPU for
+    every scored run (v1 dev, v2 dev, Gate 2; plan amendment 2026-12-10), and no CUDA context is created."""
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+
+
 def ocr_engine(gpu: bool = False):
     global _OCR
     if _OCR is None:
+        if not gpu:
+            pin_cpu()
         import easyocr
 
         _OCR = easyocr.Reader(["vi"], gpu=gpu, model_storage_directory=str(EASYOCR_DIR),
@@ -203,7 +212,8 @@ def parse_lines(lines: list[str]) -> dict[str, Any]:
             continue
         name, qty, unit, amount = parse_item_line(line)
         if not re.search(r"[^\W\d_]", name):  # two-line style: the name was on the line(s) above
-            name = (pending[-1] if not out["items"] else " ".join(pending)).strip()
+            # v1.1 (2026-12-10): no name line above and no item yet -> empty name, line skipped (was IndexError)
+            name = ((pending[-1] if pending else "") if not out["items"] else " ".join(pending)).strip()
             m = QTY_X.search(name) or X_QTY.search(name)  # "x2 CƠM TẤM" on the name line
             if m:
                 if qty == 1.0:
@@ -240,7 +250,7 @@ def rule_dev_ids() -> list[str]:
 
 def main() -> None:
     from aitra.provenance import provenance
-    from aitra.reader.data import load_split, open_image
+    from aitra.reader.data import DATASETS, load_split, open_image
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
@@ -250,25 +260,33 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--cache", type=Path, help="folder for raw OCR boxes (<id>.boxes.jsonl)")
     ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--threads", type=int, default=4, help="torch CPU threads (keeps other jobs fed)")
+    ap.add_argument("--data", choices=["v1", "v2"], default="v1", help="S2 synthetic set for --split")
     args = ap.parse_args()
+    if not args.gpu:
+        pin_cpu()
+    import torch
+
+    torch.set_num_threads(args.threads)
 
     if args.rule_dev:
         keep = set(rule_dev_ids())
         items = [(s.id, s.image_path) for s in load_split("train") if s.id in keep]
     elif args.split:
-        items = [(s.id, s.image_path) for s in load_split(args.split)]
+        items = [(s.id, s.image_path) for s in load_split(args.split, DATASETS[args.data])]
     else:
         items = sorted((p.stem, p) for p in args.images.iterdir()
                        if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"})
     args.out.mkdir(parents=True, exist_ok=True)
     if args.cache:
         args.cache.mkdir(parents=True, exist_ok=True)
-    n_ok = 0
+    n_ok = n_cached = 0
     for k, (sid, path) in enumerate(items, 1):
         cached = args.cache / f"{sid}.boxes.json" if args.cache else None
         t0 = time.perf_counter()
         if cached and cached.exists():
             boxes = json.loads(cached.read_text(encoding="utf-8"))
+            n_cached += 1
         else:
             boxes = ocr_boxes(open_image(path), gpu=args.gpu)
             if cached:
@@ -285,9 +303,12 @@ def main() -> None:
         (args.out / f"{sid}.json").write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
         if k % 25 == 0 or k == len(items):
             print(f"{k}/{len(items)} valid {n_ok}", flush=True)
+    device = {"easyocr_device": ocr_engine(args.gpu).device, "torch_num_threads": torch.get_num_threads(),
+              "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+              "torch_cuda_initialized": torch.cuda.is_initialized(), "boxes_from_cache": n_cached}
     meta = {"provenance": provenance({"component": "ocr-regex", "rule_version": RULE_VERSION,
-                                      "engine": "easyocr 1.7.2 vi", "gpu": args.gpu,
-                                      "inputs": "rule-dev-50" if args.rule_dev else str(args.split or args.images),
+                                      "engine": "easyocr 1.7.2 vi", "gpu": args.gpu, "device": device,
+                                      "inputs": "rule-dev-50" if args.rule_dev else (f"{args.data}/{args.split}" if args.split else str(args.images)),
                                       "n": len(items)}, RULE_DEV_SEED), "valid": n_ok, "n": len(items)}
     (args.out / "_run.jsonl").write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
 

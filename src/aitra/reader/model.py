@@ -11,16 +11,35 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from aitra.hf_cache import cached
+
 MODEL_ID = "Qwen/Qwen2-VL-2B-Instruct"
 REVISION = "1860c46f12b7449d0f5b426a7474ab715342bc65"
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+GIB = 1024**3
+
+
+def apply_memory_cap(cap_gib: float) -> dict[str, Any]:
+    """Cap this process's CUDA caching allocator at ``cap_gib`` GiB (amendment 2026-12-10b).
+    Call before the model loads. Returns what goes into provenance."""
+    total = torch.cuda.get_device_properties(0).total_memory
+    fraction = cap_gib * GIB / total
+    torch.cuda.set_per_process_memory_fraction(fraction, 0)
+    return {"cap_gib": cap_gib, "fraction": fraction, "total_memory_bytes": total}
+
+
+def runtime_env() -> dict[str, Any]:
+    """Environment settings recorded in provenance."""
+    import os
+
+    return {k: os.environ.get(k) for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "PYTORCH_CUDA_ALLOC_CONF")}
 
 
 def load_processor(budget: int):
     from transformers import AutoProcessor
 
     return AutoProcessor.from_pretrained(MODEL_ID, revision=REVISION, min_pixels=256 * 28 * 28,
-                                         max_pixels=budget * 28 * 28)
+                                         max_pixels=budget * 28 * 28, **cached(MODEL_ID, REVISION))
 
 
 def load_base(quantized: bool = True):
@@ -32,7 +51,7 @@ def load_base(quantized: bool = True):
         kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=torch.bfloat16, llm_int8_skip_modules=["lm_head"])
-    return Qwen2VLForConditionalGeneration.from_pretrained(MODEL_ID, **kwargs)
+    return Qwen2VLForConditionalGeneration.from_pretrained(MODEL_ID, **kwargs, **cached(MODEL_ID, REVISION))
 
 
 def lora_config(lora: dict[str, Any]):

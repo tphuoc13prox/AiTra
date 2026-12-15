@@ -1,0 +1,21 @@
+{
+  "plan": "docs/experiments/parser-ft-plan.md",
+  "model_id": "Qwen/Qwen3-1.7B",
+  "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "fallback_note": "4B fallback (only if Phuoc refuses the download): Qwen/Qwen3-4B-Instruct-2507 @ cdbee75f17c01a7cc42f958dc650907174af0554, epochs 1",
+  "seed": 1211,
+  "memory_cap_gib": 4.5,
+  "max_seq_len": 512,
+  "lora": {"r": 16, "alpha": 32, "dropout": 0.05,
+           "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]},
+  "optimizer": {"lr": 2e-4, "warmup_steps": 20, "weight_decay": 0.0, "grad_clip": 1.0},
+  "effective_batch": 16,
+  "micro_batch": null,
+  "micro_batch_note": "set by the fit check (largest of 16/8/4 under the cap), written in an amendment first",
+  "epochs": 2,
+  "checkpoint_every": 50,
+  "keep_last": 2,
+  "decode": {"max_new_tokens": 192, "batch_size": 16},
+  "ft2": {"epochs": 1, "lr": 1e-4, "warmup_steps": 10},
+  "judge": {"order_seed": 1209, "budget_hours": 1.5}
+}

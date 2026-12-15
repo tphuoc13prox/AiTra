@@ -34,7 +34,7 @@ def make_real(root: Path, n=12, source=_source):
         split = SplitInstruction(people=["A", "B"], assignments=[Assignment(item=0, people=["A"])])
         src = source(i)
         rec = LabelRecord(image=f"{stem}.jpg", receipt=_receipt(i), sentence="A ăn món 1", split=split,
-                          exclude=(i == n - 1), source=src,
+                          sentence_by="author", labeler="Phuoc", exclude=(i == n - 1), source=src,
                           source_url="https://example.test/pin/%d" % i if src == "web" else "")
         (root / "labels" / f"{stem}.json").write_text(rec.model_dump_json(), encoding="utf-8")
     return [f"20261207-{i:02d}" for i in range(n - 1)]
@@ -374,19 +374,19 @@ def test_hash_batch_s_refuses_rows_that_do_not_resolve(tmp_path, capsys):
     real = tmp_path / "real"
     (real / "sentences").mkdir(parents=True)
     tsv = real / "sentences" / "test_sentences.tsv"
-    ok_rows = [["s1", "Bia Tiger x5 | Mực nướng", "câu một bí mật", "1=Phước:2; nguoi=Phước,Nam"],
-               ["s2", "Lẩu | Bia", "câu hai bí mật", "1=Phước:2,Nam:1; nguoi=Phước,Nam"]]  # ratio stays weights
-    bad_rows = [["s3", "Phở bò | Trà đá", "câu ba bí mật", "1=Phước:2; nguoi=Phước,Nam"],  # forgot x2
-                ["s4", "Phở bò", "câu bốn bí mật", "5=Phước; nguoi=Phước,Nam"]]  # item out of range
+    ok_rows = [["t1", "Bia Tiger x5 | Mực nướng", "câu một bí mật", "1=Phước:2; nguoi=Phước,Nam"],
+               ["t2", "Lẩu | Bia", "câu hai bí mật", "1=Phước:2,Nam:1; nguoi=Phước,Nam"]]  # ratio stays weights
+    bad_rows = [["t3", "Phở bò | Trà đá", "câu ba bí mật", "1=Phước:2; nguoi=Phước,Nam"],  # forgot x2
+                ["t4", "Phở bò", "câu bốn bí mật", "5=Phước; nguoi=Phước,Nam"]]  # item out of range
     _tsv(tsv, ok_rows + bad_rows)
     out = tmp_path / "manifest-S.json"
     args = ["--root", str(real), "--batch", "S", "--subdirs", "sentences", "--out", str(out)]
     assert hash_test_set.main(args) == 2 and not out.exists()
     printed = capsys.readouterr().out
-    assert "row s3: item 1: one person counted 2" in printed and "row s4:" in printed
-    assert "row s1" not in printed and "row s2" not in printed
+    assert "row t3: item 1: one person counted 2" in printed and "row t4:" in printed
+    assert "row t1" not in printed and "row t2" not in printed
     assert "bí mật" not in printed and "Phước" not in printed and "Phở" not in printed  # ids and reasons only
-    _tsv(tsv, ok_rows + [["s3", "Phở bò x2 | Trà đá", "câu ba bí mật", "1=Phước:2; nguoi=Phước,Nam"]])
+    _tsv(tsv, ok_rows + [["t3", "Phở bò x2 | Trà đá", "câu ba bí mật", "1=Phước:2; nguoi=Phước,Nam"]])
     assert hash_test_set.main(args) == 0 and out.exists()
 
 
@@ -397,20 +397,20 @@ def test_phuoc_checker_shows_label_errors_and_hash_does_not(tmp_path, capsys):
     real = tmp_path / "real"
     (real / "sentences").mkdir(parents=True)
     tsv = real / "sentences" / "test_sentences.tsv"
-    _tsv(tsv, [["s1", "Lẩu | Bia", "câu một bí mật", "1=Phước; nguoi=Phước,Nam"],
-               ["s2", "Phở bò", "câu hai bí mật", "7=Phước; nguoi=Phước,Nam"],  # item out of range
-               ["s3", "Phở bò", "câu ba bí mật", "1=Phước,Khôi; nguoi=Phước,Nam"]])  # name not in nguoi=
+    _tsv(tsv, [["t1", "Lẩu | Bia", "câu một bí mật", "1=Phước; nguoi=Phước,Nam"],
+               ["t2", "Phở bò", "câu hai bí mật", "7=Phước; nguoi=Phước,Nam"],  # item out of range
+               ["t3", "Phở bò", "câu ba bí mật", "1=Phước,Khôi; nguoi=Phước,Nam"]])  # name not in nguoi=
     assert check(tsv) == 1
     shown = capsys.readouterr().out
-    assert "row s2: label or items cannot be parsed: item 7 out of range" in shown
-    assert "row s3:" in shown and "Khôi" in shown  # Phuoc sees what to fix
-    assert "bí mật" not in shown and "row s1" not in shown  # never the sentence
+    assert "row t2: label or items cannot be parsed: item 7 out of range" in shown
+    assert "row t3:" in shown and "Khôi" in shown  # Phuoc sees what to fix
+    assert "bí mật" not in shown and "row t1" not in shown  # never the sentence
 
     args = ["--root", str(real), "--batch", "S", "--subdirs", "sentences", "--out", str(tmp_path / "m.json")]
     assert hash_test_set.main(args) == 2
     hashed = capsys.readouterr().out
-    assert "row s2: label or items cannot be parsed; run `python -m aitra.data.splits.labeled_tsv" in hashed
-    assert "row s3:" in hashed
+    assert "row t2: label or items cannot be parsed; run `python -m aitra.data.splits.labeled_tsv" in hashed
+    assert "row t3:" in hashed
     assert "out of range" not in hashed and "Khôi" not in hashed and "Phước" not in hashed and "bí mật" not in hashed
 
 
@@ -426,3 +426,83 @@ def test_runner_gate3_load_error_does_not_quote_the_label(tmp_path):
     msg = str(exc.value)
     assert "does not load" in msg and "Khôi" not in msg and "Phước" not in msg
     assert exc.value.__cause__ is None and exc.value.__suppress_context__  # no chained traceback text
+
+
+def test_gate3_rows_are_counted_by_who_wrote_them(tmp_path, capsys):
+    import hash_test_set
+    from aitra.eval.labels import sentence_writer
+
+    assert [sentence_writer(i) for i in ("t001", "T-2", "p_3", "P4", "test", "q1", "s1", "")] == [
+        "ai", "ai", "author", "author", None, None, None, None]
+    real = tmp_path / "real"
+    (real / "sentences").mkdir(parents=True)
+    tsv = real / "sentences" / "test_sentences.tsv"
+    rows = [[f"t{i:03d}", "Lẩu | Bia", "câu bí mật", "1=A; nguoi=A,B"] for i in range(1, 5)]
+    rows += [[f"p{i:03d}", "Lẩu | Bia", "câu bí mật", "bao=B; nguoi=A,B"] for i in range(1, 3)]
+    man = tmp_path / "manifest-S.json"
+    args = ["--root", str(real), "--batch", "S", "--subdirs", "sentences", "--out", str(man)]
+    _tsv(tsv, rows + [["x9", "Lẩu", "câu bí mật", "1=A; nguoi=A,B"]])
+    assert hash_test_set.main(args) == 2 and not man.exists()
+    assert "1 rows have an id that does not say who wrote the sentence" in capsys.readouterr().out
+    _tsv(tsv, rows)
+    assert hash_test_set.main(args) == 0
+    shown = capsys.readouterr().out
+    assert "GATE 3 SENTENCES: 4 drafted by an AI model (t…), 2 written by the author (p…)" in shown and "bí mật" not in shown
+    c = json.loads(man.read_text(encoding="utf-8"))["counts"]
+    assert (c["sentence_rows"], c["sentence_rows_ai"], c["sentence_rows_author"]) == (6, 4, 2)
+
+    good = {"people": ["A", "B"], "assignments": [{"item": 0, "people": ["A"]}]}
+    folders = {}
+    for name, ids in (("ft", ["t001", "t002", "t003", "t004"]), ("rules", ["t001"])):  # right on these rows only
+        folders[name] = real / "predictions" / "gate3" / name
+        folders[name].mkdir(parents=True)
+        for i in ids:
+            (folders[name] / f"{i}.json").write_text(json.dumps(good), encoding="utf-8")
+
+    def run(out):
+        return main(["parser", "--name", "g3", "--gold", str(tsv), "--system", f"ft={folders['ft']}", "--baseline",
+                     f"rules={folders['rules']}", "--gate", "gate3", "--who", "S3+S5", "--manifest", str(man),
+                     "--out", str(tmp_path / out), "--B", "200"], look_log=tmp_path / f"{out}.csv", real_dir=real)
+
+    res = run("a.json")
+    assert res["sentences_by"] == {"ai": 4, "author": 2} and res["per_unit"]["sentence_by"][-1] == "author"
+    part = res["by_sentence_writer"]["author"]
+    assert part["n_units"] == 2 and part["descriptive_only"] and part["systems"]["ft"]["exact_match"]["value"] == 0.0
+    assert res["n_units"] == 6 and res["systems"]["ft"]["exact_match"]["value"] == pytest.approx(4 / 6)  # pooled
+    shown = capsys.readouterr().out
+    assert "sentences: 2 written by the author, 4 AI-drafted" in shown
+    assert "[sentences by author n=2 (descriptive only)] ft: exact_match = 0.000" in shown
+
+    _tsv(tsv, rows[:4])  # no author-written rows: counts only, no extra row
+    man.unlink()
+    assert hash_test_set.main(args) == 0
+    res = run("b.json")
+    assert res["sentences_by"] == {"ai": 4} and "by_sentence_writer" not in res
+
+
+def test_parser_breakdown_by_speaker_is_descriptive(tmp_path, capsys):
+    tsv = tmp_path / "s.tsv"
+    rows = [[f"t{i}", "Lẩu | Bia", "câu bí mật", "1=Tôi; nguoi=Tôi,B"] for i in range(1, 13)]
+    rows += [[f"t{i}", "Lẩu | Bia", "câu bí mật", "1=A; nguoi=A,B"] for i in range(13, 16)]
+    _tsv(tsv, rows)
+    pred = tmp_path / "ft"
+    pred.mkdir()
+    for r in rows:  # writes the speaker as typed, so every speaker row is wrong
+        who = "A" if int(r[0][1:]) >= 13 else "tui"
+        (pred / f"{r[0]}.json").write_text(json.dumps({"people": [who, "B"], "assignments": [{"item": 0, "people": [who]}]}),
+                                           encoding="utf-8")
+
+    def run(out):
+        return main(["parser", "--name", "x", "--gold", str(tsv), "--system", f"ft={pred}", "--baseline", f"b={pred}",
+                     "--out", str(tmp_path / out), "--B", "100"], look_log=tmp_path / "l.csv", real_dir=tmp_path / "no")
+
+    res = run("a.json")
+    part = res["by_speaker"]
+    assert {k: v["n_units"] for k, v in part.items()} == {"speaker": 12, "no_speaker": 3}
+    assert all(v["descriptive_only"] for v in part.values())  # also with 10 or more sentences
+    assert part["speaker"]["systems"]["ft"]["exact_match"]["value"] == 0.0
+    assert part["no_speaker"]["systems"]["ft"]["exact_match"]["value"] == 1.0
+    assert res["systems"]["ft"]["exact_match"]["value"] == pytest.approx(3 / 15)  # pooled: decides
+    assert "[gold has Tôi n=12 (descriptive only)] ft: exact_match = 0.000" in capsys.readouterr().out
+    _tsv(tsv, rows[12:])
+    assert "by_speaker" not in run("b.json")

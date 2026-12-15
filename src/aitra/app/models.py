@@ -7,13 +7,16 @@ Design (docs/app-pipeline.md):
 - A model engine has a planned GPU size (``gib``). ``ModelManager.call`` holds one lock for all
   model engines (one GPU job at a time; requests queue) and, before a model engine runs for the
   first time, unloads the least recently used other model until the planned sizes fit the budget
-  (6 GB card: reader ~3 GiB, parser ~1.5 GiB, budget 4.5 GiB = the per-process cap S1/S3 use).
+  (6 GB card: reader 2.4 GiB, parser 2.0 GiB, budget 4.5 GiB = the per-process cap S1/S3 use).
   With a short budget the reader is unloaded before the parser loads, and the other way round.
 - Unloading calls the module's ``unload()`` if it has one, else resets the module-level cache the
   engine keeps (``_READER`` for ``aitra.reader.infer``), then ``gc.collect()`` and
   ``torch.cuda.empty_cache()`` (only if torch is already imported and CUDA already initialised).
-- If the module has ``load()``, it is called on first use so load time is reported apart from
-  inference; otherwise the first call's time includes the load.
+- A model engine that runs out of GPU memory is tried once more after the other models are unloaded.
+- Loading is apart from running: the module's ``load()`` if it has one, else ``ModelSpec.load``. A failed
+  load raises ``ModelLoadError``; the next request tries again.
+- ``ModelManager.start_loading`` loads the configured models in a background thread when the app
+  starts. Requests wait for that load (same lock); if it fails, the waiting ones do not repeat it.
 
 No model is loaded here in tests: engines are fakes.
 """
@@ -23,6 +26,7 @@ from __future__ import annotations
 import gc
 import importlib
 import importlib.util
+import json
 import logging
 import sys
 import threading
@@ -30,6 +34,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
@@ -40,17 +45,33 @@ DEFAULT_GPU_BUDGET_GIB = 4.5
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Planned GPU memory of a model engine and the module attribute caching its model."""
+    """Planned GPU memory of a model engine, the module attribute caching its model, and the package
+    config naming its base model (``model_id``, ``revision``)."""
 
     gib: float
     cache_attr: str | None = None
+    config: str | None = None
+    load: Callable[[ModuleType], None] | None = None  # for a module without a load() hook
 
 
-# Engines known to hold a GPU model. Sizes are planning numbers (coordinator, 2026-12-11);
-# replace them with measured peaks on 17 Dec.
+def _load_reader(module: ModuleType) -> None:
+    """What ``read_receipt`` does on its first call, so the weights can load before the first photo.
+    Like S3's parser, refuse to start next to another python job on the GPU (a training run)."""
+    if module._READER is None:
+        from aitra.parser.model import other_gpu_python
+
+        adapter = module.app_adapter()  # a wrong path fails before any weight is loaded
+        if others := other_gpu_python():
+            raise RuntimeError(f"GPU BUSY: another python compute process is running: {others}")
+        module._READER = module.Reader(adapter)
+
+
+# Engines known to hold a GPU model. Sizes: peaks measured 2026-12-14 (results/app-e2e), reserved
+# memory, rounded up: reader 2.1 (1.5 at rest), parser 1.9 while loading (1.4 at rest).
 KNOWN_MODELS: dict[str, ModelSpec] = {
-    "aitra.reader.infer:read_receipt": ModelSpec(gib=3.0, cache_attr="_READER"),  # Qwen2-VL-2B NF4 + LoRA
-    "aitra.parser.infer:parse_split": ModelSpec(gib=1.5, cache_attr="_PARSER"),  # Qwen3-1.7B NF4 + LoRA
+    "aitra.reader.infer:read_receipt": ModelSpec(gib=2.4, cache_attr="_READER", config="reader/config.json",
+                                                    load=_load_reader),  # Qwen2-VL-2B NF4 + LoRA
+    "aitra.parser.infer:parse_split": ModelSpec(gib=2.0, cache_attr="_PARSER", config="parser/ft_config.json"),  # Qwen3-1.7B NF4 + LoRA
 }
 
 
@@ -59,6 +80,14 @@ def split_spec(spec: str) -> tuple[str, str]:
     if not module or not attr or ":" in attr:
         raise ValueError(f"expected 'package.module:function', got {spec!r}")
     return module, attr
+
+
+class ModelLoadError(RuntimeError):
+    """A model engine could not be loaded. ``oom``: for lack of GPU memory."""
+
+    def __init__(self, message: str, oom: bool = False):
+        super().__init__(message)
+        self.oom = oom
 
 
 class Engine:
@@ -73,8 +102,16 @@ class Engine:
         self.spec = spec
         self.gib = gib if gib is not None else (known.gib if known else 0.0)
         self.cache_attr = cache_attr if cache_attr is not None else (known.cache_attr if known else None)
+        self.base: dict[str, str] | None = None  # {"model_id", "revision"} of a known model engine
+        if known and known.config:
+            cfg = json.loads((Path(__file__).parents[1] / known.config).read_text(encoding="utf-8"))
+            self.base = {k: cfg[k] for k in ("model_id", "revision")}
+        self._load_hook = known.load if known else None
         self._fn = fn
         self._module: ModuleType | None = None
+        self.loading = False  # being loaded, or next in line at startup
+        self.failed_loads = 0
+        self.load_error: ModelLoadError | None = None  # of the last load, None once one succeeds
         self.loads = 0
         self.last_load_ms: float | None = None
         if spec is not None:
@@ -94,13 +131,31 @@ class Engine:
         """Import (and for model engines, load) on first use; returns milliseconds spent."""
         if self._fn is not None:
             return 0.0
+        if not self.is_model:
+            return self._load()
+        self.loading, error = True, None
+        try:
+            return self._load()
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - SystemExit must not stop the server
+            error = ModelLoadError(f"{type(e).__name__}: {e}", oom=is_gpu_oom(e))
+        finally:
+            self.loading = False
+        # Raised here, not in the except block: the original traceback would keep half-loaded weights alive.
+        self.failed_loads += 1
+        self.load_error = error
+        raise error
+
+    def _load(self) -> float:
         t0 = time.perf_counter()
         module, attr = split_spec(self.spec)  # type: ignore[arg-type]
         self._module = importlib.import_module(module)
         fn = getattr(self._module, attr)
         if self.is_model and callable(getattr(self._module, "load", None)):
             self._module.load()
+        elif self._load_hook is not None:
+            self._load_hook(self._module)
         self._fn = fn
+        self.load_error = None
         self.loads += 1
         self.last_load_ms = round((time.perf_counter() - t0) * 1000, 1)
         return self.last_load_ms
@@ -122,7 +177,13 @@ class Engine:
 
     def status(self) -> dict[str, Any]:
         return {"name": self.name, "spec": self.spec, "gib": self.gib, "loaded": self.loaded,
-                "loads": self.loads, "last_load_ms": self.last_load_ms}
+                "loads": self.loads, "last_load_ms": self.last_load_ms, "state": self.state}
+
+    @property
+    def state(self) -> str:
+        if self.loaded:
+            return "ready"
+        return "loading" if self.loading else "failed" if self.load_error else "idle"
 
 
 def _cuda_free_gib() -> float | None:
@@ -139,6 +200,11 @@ def _release_gpu_cache() -> None:
     torch = sys.modules.get("torch")
     if torch is not None and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
+
+
+def is_gpu_oom(e: BaseException) -> bool:
+    """CUDA out of memory, by class name so that torch is not imported here."""
+    return type(e).__name__ == "OutOfMemoryError" or getattr(e, "oom", False)
 
 
 @dataclass
@@ -169,19 +235,68 @@ class ModelManager:
             finally:
                 timing.run_ms = round((time.perf_counter() - t0) * 1000, 1)
             return out, timing
+        failed_before = engine.failed_loads
         with self._lock:
+            if engine.failed_loads > failed_before and not engine.loaded:  # the load this call waited for failed
+                raise engine.load_error  # type: ignore[misc]
             timing = CallTiming()
-            if not engine.loaded:
-                timing.unloaded = self._make_room(engine)
-                timing.load_ms = engine.load()
-            self._loaded[engine.name] = engine
-            self._loaded.move_to_end(engine.name)
-            t0 = time.perf_counter()
             try:
-                out = engine(*args)
-            finally:
-                timing.run_ms = round((time.perf_counter() - t0) * 1000, 1)
-            return out, timing
+                return self._call_model(engine, args, timing), timing
+            except Exception as e:  # noqa: BLE001
+                if not is_gpu_oom(e):
+                    raise
+                log.warning("%s ran out of GPU memory, trying once more on its own: %s", engine.name, e)
+            # Outside the except block: there, the traceback would keep the failed call's tensors alive.
+            others = [n for n, x in self._loaded.items() if x is not engine and x.loaded]
+            for name in others:
+                self.unload(name)
+            timing.unloaded += others
+            self._release()
+            return self._call_model(engine, args, timing), timing
+
+    def start_loading(self, engines: list[Engine]) -> threading.Thread | None:
+        """Load these model engines in the background, in order, as far as the budget keeps them all
+        loaded. Returns the thread, or None when there is nothing to load (stubs, rules, OCR)."""
+        todo, planned = [], self._planned_gib()
+        for e in engines:
+            if e.is_model and not e.loaded and planned + e.gib <= self.budget_gib:
+                todo.append(e)
+                planned += e.gib
+        if not todo:
+            return None
+        for e in todo:
+            e.loading = True
+
+        def run() -> None:
+            for e in todo:
+                with self._lock:
+                    if e.loaded:  # a request got here first
+                        continue
+                    log.info("loading model %s ...", e.name)
+                    try:
+                        ms = e.load()
+                        self._loaded[e.name] = e
+                        log.info("model %s is ready (%.0f s)", e.name, ms / 1000)
+                        continue
+                    except ModelLoadError as err:
+                        log.error("model %s did not load, the app goes on without it: %s", e.name, err)
+                    self._release()
+
+        thread = threading.Thread(target=run, name="aitra-load-models", daemon=True)
+        thread.start()
+        return thread
+
+    def _call_model(self, engine: Engine, args: tuple, timing: CallTiming) -> Any:
+        if not engine.loaded:
+            timing.unloaded += self._make_room(engine)
+            timing.load_ms += engine.load()
+        self._loaded[engine.name] = engine
+        self._loaded.move_to_end(engine.name)
+        t0 = time.perf_counter()
+        try:
+            return engine(*args)
+        finally:
+            timing.run_ms = round(timing.run_ms + (time.perf_counter() - t0) * 1000, 1)
 
     def _planned_gib(self) -> float:
         return sum(e.gib for e in self._loaded.values() if e.loaded)

@@ -8,11 +8,13 @@ Windows asks once whether python may accept connections: allow it on *private* n
 from __future__ import annotations
 
 import argparse
+import logging
 import socket
 
 import uvicorn
 
 from aitra.app.main import create_app
+from aitra.hf_cache import BaseModelNotFound
 
 
 def lan_addresses() -> list[str]:
@@ -29,10 +31,21 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
 
+    log = logging.getLogger("aitra.app")  # when models start loading, are ready or failed
+    log.setLevel(logging.INFO)
+    log.addHandler(logging.StreamHandler())
+    log.propagate = False
     app = create_app()
     eng = app.state.engines
+    try:
+        bases = eng.find_bases()
+    except BaseModelNotFound as e:
+        bases = []
+        print(f"Thiếu model gốc, app vẫn chạy với cách dự phòng: {e}")
     chain = lambda es: " -> ".join(e.name for e in es)  # noqa: E731
     print(f"AiTra  reader: {chain(eng.readers)}  parser: {chain(eng.parsers)}  GPU budget {eng.models.budget_gib:g} GiB")
+    for name, snapshot in bases:
+        print(f"  {name}: {snapshot}")
     print(f"  Trên laptop:     http://127.0.0.1:{args.port}")
     if args.host == "0.0.0.0":
         for a in lan_addresses():

@@ -38,3 +38,9 @@ def test_group_lines_by_vertical_overlap():
              {"x0": 10, "y0": 12, "x1": 120, "y1": 32, "text": "Phở bò", "conf": 1},
              {"x0": 10, "y0": 50, "x1": 120, "y1": 70, "text": "Tổng", "conf": 1}]
     assert group_lines(boxes) == ["Phở bò 35.000", "Tổng"]
+
+
+def test_amount_only_first_line_without_name_does_not_crash():
+    # v1.1: a priced line with no letters, before any item and with no name line above, is skipped
+    d = parse_lines(["45.000", "Cơm tấm 1 45.000", "Tổng cộng 45.000"])
+    assert [i["name"] for i in d["items"]] == ["Cơm tấm"]

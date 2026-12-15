@@ -23,7 +23,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ValidationError
 
 from aitra.app.interfaces import Engines, ParseError, ReadError
-from aitra.app.models import Engine
+from aitra.app.models import Engine, ModelLoadError, is_gpu_oom
 from aitra.calc import SplitError, item_matrix
 from aitra.check import CheckResult
 from aitra.schema import Receipt, SplitInstruction
@@ -90,7 +90,7 @@ def _short_error(e: BaseException) -> str:
     if isinstance(e, json.JSONDecodeError):
         return "invalid JSON"
     msg = str(e).splitlines()[0] if str(e) else ""
-    return f"{type(e).__name__}: {msg}"[:200]
+    return f"{type(e).__name__}: {msg}"[:400]
 
 
 def _run_chain(engines: Engines, chain: list[Engine], args: tuple, accept) -> tuple[Any, list[Attempt], list[BaseException]]:
@@ -103,7 +103,8 @@ def _run_chain(engines: Engines, chain: list[Engine], args: tuple, accept) -> tu
             att.load_ms, att.run_ms, att.unloaded = t.load_ms, t.run_ms, t.unloaded
             value = accept(out)
         except Exception as e:  # noqa: BLE001 - any engine failure moves to the next engine
-            if not isinstance(e, (ReadError, ParseError, SplitError, ValidationError, json.JSONDecodeError, TypeError)):
+            if not isinstance(e, (ReadError, ParseError, SplitError, ModelLoadError, ValidationError,
+                                  json.JSONDecodeError, TypeError)):
                 log.exception("engine %s failed", eng.name)
             att.error = _short_error(e)
             attempts.append(att)
@@ -119,7 +120,15 @@ def read(engines: Engines, image_path: Path) -> ReadOutcome:
     receipt, attempts, errors = _run_chain(engines, engines.readers, (image_path,), lambda out: _coerce(out, Receipt))
     if receipt is None:
         user = [e for e in errors if isinstance(e, ReadError)]
-        raise ReadError(str(user[-1]) if user else "Không đọc được hóa đơn. Hãy chụp lại ảnh rõ hơn.")
+        if user:
+            raise ReadError(str(user[-1]))
+        if any(type(e).__name__ == "UnidentifiedImageError" for e in errors):  # PIL; HEIC needs an extra package
+            raise ReadError("Không mở được file ảnh này (có thể là HEIC của iPhone). Hãy chụp thẳng trong app, hoặc chọn ảnh JPG/PNG.")
+        if any(is_gpu_oom(e) for e in errors):  # another photo would not help
+            raise ReadError("Máy đang thiếu bộ nhớ GPU nên chưa đọc được. Đóng bớt ứng dụng nặng rồi thử lại, hoặc nhập tay.")
+        if any(isinstance(e, ModelLoadError) for e in errors):
+            raise ReadError("Chưa nạp được model đọc hóa đơn nên chưa đọc được ảnh. Hãy nhập tay, hoặc mở lại app trên laptop.")
+        raise ReadError("Không đọc được hóa đơn. Hãy chụp lại ảnh rõ hơn.")
     return ReadOutcome(engine=attempts[-1].engine, attempts=attempts, receipt=receipt)
 
 

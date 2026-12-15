@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,7 +13,11 @@ from aitra.schema import Receipt, SplitInstruction
 
 LABEL_FORMAT = "aitra-label/1"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
-SOURCES = ("own", "web")  # ADR-0003 amendment 2026-12-08: Phuoc's photos / Pinterest
+SOURCES = ("own", "friend", "web")  # ADR-0003 1a: photos by Phuoc / by friends or family / public web
+AI_DRAFT = "ai-draft"  # ``labeler`` of a drafted label Phuoc has not saved yet (ADR-0003, 2026-12-13d)
+AI_CHECKED = "ai-checked"  # ``labeler`` of a label accepted on two matching AI readings, not seen by Phuoc (2026-12-13e)
+SENTENCE_BY = ("author", "ai")  # who wrote the split sentence: Phuoc / an AI model
+E2E_DRAW = "e2e-draw.json"  # in results/test-set/: the bills drawn for AI-drafted sentences
 
 
 class LabelRecord(BaseModel):
@@ -24,9 +29,13 @@ class LabelRecord(BaseModel):
     receipt: Receipt | None = None
     sentence: str | None = None
     split: SplitInstruction | None = None
-    source: Literal["own", "web"] | None = Field(
-        None, description="own = photographed by Phuoc; web = downloaded from Pinterest (ADR-0003 1a).")
-    source_url: str = Field("", description="Private: pin URL. Stays in the label file under real/, "
+    sentence_by: Literal["author", "ai"] | None = Field(
+        None, description="Who wrote the sentence: author = Phuoc; ai = drafted by an AI model, also when "
+                          "Phuoc corrected it (ADR-0003, 2026-12-13d).")
+    source: Literal["own", "friend", "web"] | None = Field(
+        None, description="own = photographed by Phuoc; friend = by Phuoc's friends or family; "
+                          "web = from a publicly visible web page (ADR-0003 1a).")
+    source_url: str = Field("", description="Private: page URL. Stays in the label file under real/, "
                                             "never copied into manifests or results.")
     exclude: bool = False
     exclude_reason: str | None = None
@@ -38,6 +47,40 @@ class LabelRecord(BaseModel):
     def complete(self) -> bool:
         """Receipt, sentence and split are all present."""
         return self.receipt is not None and bool(self.sentence) and self.split is not None
+
+    @property
+    def checked_by(self) -> str | None:
+        """``author`` (saved in the labeler by a person), ``ai-checked``, ``ai-draft``, or None if not stated."""
+        who = (self.labeler or "").strip().casefold()
+        return who if who in (AI_DRAFT, AI_CHECKED) else "author" if who else None
+
+    @property
+    def awaiting_review(self) -> bool:
+        """Written by an AI model and not yet saved by Phuoc in the labeler."""
+        return self.checked_by == AI_DRAFT
+
+
+def read_sentence_origins(draw: Path) -> dict[str, str]:
+    """stem -> "ai" (drawn for an AI draft) or "author" (had a sentence before the draw), from E2E_DRAW."""
+    if not Path(draw).is_file():
+        return {}
+    d = json.loads(Path(draw).read_text(encoding="utf-8"))
+    return {**{s: "author" for s in d["already_had_a_sentence"]}, **{e["stem"]: "ai" for e in d["drawn"]}}
+
+
+def sentence_origin(stem: str, rec: LabelRecord, known: dict[str, str]) -> str | None:
+    """Who wrote the label's sentence. Labels saved before ``sentence_by`` existed fall back to the
+    ``ai-draft`` mark, then to the draw record (``known``); None = no sentence, or not known."""
+    if not rec.sentence:
+        return None
+    return rec.sentence_by or ("ai" if rec.awaiting_review else known.get(stem))
+
+
+def sentence_writer(row_id: str) -> str | None:
+    """Gate 3 rows: ``t012`` = drafted by an AI model ("ai"), ``p012`` = written by Phuoc ("author");
+    None for any other id (ADR-0003, 2026-12-13f)."""
+    m = re.match(r"([tp])[-_]?\d", row_id.strip(), re.IGNORECASE)
+    return {"t": "ai", "p": "author"}[m.group(1).lower()] if m else None
 
 
 def load_label(path: Path) -> LabelRecord:

@@ -1,7 +1,9 @@
 """Real, model-free engines behind the app interfaces (thin adapters; the logic lives in S1/S3 code).
 
-- ``rules_parser``: the frozen keyword rules ``aitra.parser.rules.parse_split`` (S3), with errors
-  turned into ``ParseError`` messages in Vietnamese.
+- ``rules_parser``: S3's keyword rules ``aitra.parser.rules_v3.parse_split`` (the frozen v2 rules plus
+  names of several words, "Huy Sơn" = one person), with errors turned into ``ParseError`` messages
+  in Vietnamese. Known limit of v3: names next to each other without a comma or "và"
+  ("Phước Nam chia đều") are read as one person.
 - ``ocr_regex_reader``: S1's OCR+regex baseline (``aitra.reader.ocr_regex``: EasyOCR on CPU, then
   the frozen rules). It calls S1's public functions in order; no rule is copied here.
 
@@ -25,11 +27,11 @@ OCR_FAILED_VI = "Không đọc được hóa đơn từ ảnh này. Hãy chụp 
 
 
 def rules_parser(sentence: str, items: Sequence[LineItem]) -> SplitInstruction:
-    from aitra.parser import rules
+    from aitra.parser import rules_v3
 
     try:
-        return rules.parse_split(sentence, list(items))
-    except rules.ParseError as e:
+        return rules_v3.parse_split(sentence, list(items))
+    except rules_v3.ParseError as e:
         raise ParseError(NO_PERSON_VI if "no person" in str(e) else NOT_UNDERSTOOD_VI) from e
     except (ValidationError, ValueError) as e:
         raise ParseError(NOT_UNDERSTOOD_VI) from e

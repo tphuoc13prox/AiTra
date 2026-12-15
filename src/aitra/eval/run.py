@@ -25,7 +25,7 @@ Gold formats
 Prediction formats: folder of <id>.json or JSONL lines {"id", ...}; a missing or invalid
 prediction counts as a failure. e2e predictions may carry "latency_s".
 
-Sources (ADR-0003 1a): when units carry a source (own/web; from the manifest, the label's
+Sources (ADR-0003 1a): when units carry a source (own/friend/web; from the manifest, the label's
 "source" or a JSONL "source" key), every metric is also reported per source under "by_source".
 The pass rule is decided on all units pooled; a source with fewer than 10 units is descriptive only.
 """
@@ -38,6 +38,7 @@ import json
 import math
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -45,13 +46,14 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from aitra.eval import bootstrap as bs
-from aitra.eval.labels import LabelRecord, read_records
+from aitra.eval.labels import LabelRecord, read_records, sentence_writer
 from aitra.eval.looklog import LOOK_LOG, is_real_path, log_look, previous_runs
 from aitra.eval.manifest import load_manifest, paths_in, verify_manifest
 from aitra.eval.metrics import (
     ITEM_KEYS,
     UNITS_TOL,
     NonCanonical,
+    canon_person,
     canonical_split,
     parse_amounts,
     parse_receipt,
@@ -64,6 +66,7 @@ from aitra.paths import REAL_DIR, REPO_ROOT, RESULTS_DIR
 from aitra.provenance import provenance
 
 RESULT_FORMAT = "aitra-eval/1"
+SPEAKER = canon_person("Tôi")  # how gold labels write the person typing (ADR-0003 section 7)
 DESCRIPTIVE_MIN_N = 10  # per-source numbers on fewer units are descriptive only (ADR-0003 1a)
 
 
@@ -149,10 +152,11 @@ def load_gold(component: str, path: Path, ids: list[str] | None,
               sources: dict[str, str | None] | None = None, meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """id -> gold object: Receipt (reader), (SplitInstruction, quantities) (parser), amounts (e2e).
 
-    If ``sources`` is a dict, it is filled with id -> source (own/web) where the gold carries one.
+    If ``sources`` is a dict, it is filled with id -> source (own/friend/web) where the gold carries one.
     If ``meta`` is a dict and e2e gold is computed from labels, ``meta["e2e_gold"]`` gets the
     calculator info, and ``meta["e2e_left_out_no_sentence"]`` the ids of bills left out because
     their label has no sentence or split (the e2e eval uses only bills with both).
+    ``meta["e2e_sentence_by"]`` maps each scored bill to author/ai as its label says.
     """
     sources = {} if sources is None else sources
     meta = {} if meta is None else meta
@@ -181,6 +185,7 @@ def load_gold(component: str, path: Path, ids: list[str] | None,
                     sources.pop(i, None)
                     continue
                 out[i] = gold_amounts(i, lab)
+                meta.setdefault("e2e_sentence_by", {})[i] = lab.sentence_by
                 meta.setdefault("e2e_gold", calculator_info())
             elif component == "reader":
                 if lab.receipt is None:
@@ -444,7 +449,8 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
     out_path = args.out or RESULTS_DIR / args.name / f"{args.component}.json"
 
     is_real = args.manifest is not None or any(is_real_path(p, real_dir) for p in inputs)
-    manifest_info, ids, manifest_sources = None, None, {}
+    manifest_info, ids, manifest_sources, manifest_sentence_by = None, None, {}, {}
+    manifest_checked_by: dict[str, str | None] = {}
     if is_real:
         if not (args.gate and args.who and args.manifest):
             raise SystemExit("real test set: --gate, --who and --manifest are required (ADR-0003)")
@@ -471,6 +477,8 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
         manifest_info = {"path": _relpath(args.manifest), "batch": manifest["batch"],
                          "list_sha256": manifest["list_sha256"]}
         manifest_sources = manifest.get("sources") or {}
+        manifest_sentence_by = manifest.get("sentence_by") or {}
+        manifest_checked_by = manifest.get("checked_by") or {}
         gold_rel = None
         try:
             gold_rel = args.gold.resolve().relative_to(Path(manifest["root"]).resolve()).as_posix()
@@ -487,6 +495,12 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
     gold_meta: dict[str, Any] = {}
     gold = load_gold(args.component, args.gold, ids, gold_sources, gold_meta)
     sources = [manifest_sources.get(i) or gold_sources.get(i) for i in gold]
+    label_sentence_by = gold_meta.pop("e2e_sentence_by", None)
+    sentence_by = None if label_sentence_by is None else [
+        manifest_sentence_by.get(i) or label_sentence_by.get(i) or "unknown" for i in gold]
+    if args.component == "parser" and any(writers := [sentence_writer(i) for i in gold]):
+        sentence_by = [w or "unknown" for w in writers]  # Gate 3: the id prefix says who wrote the row
+    checked_by = [manifest_checked_by.get(i) or "unknown" for i in gold] if manifest_checked_by else None
     primary, _ = _metric_defs(args.component)
     scored = {sys_name: score_system(args.component, gold, sys_path)}
     for name, path in baselines:
@@ -502,6 +516,10 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
         "n_units": len(gold),
         **({"left_out_no_sentence": len(gold_meta["e2e_left_out_no_sentence"])}
            if "e2e_left_out_no_sentence" in gold_meta else {}),
+        # who wrote the split sentences: counts only (ADR-0003, amendment 2026-12-13d)
+        **({"sentences_by": dict(Counter(sentence_by))} if sentence_by else {}),
+        # gold labels checked by the author / accepted on two matching AI readings (2026-12-13e)
+        **({"labels_checked_by": dict(Counter(checked_by))} if checked_by else {}),
         "primary_metric": primary,
         "candidate": sys_name,
         "systems": {n: summarize(args.component, s, args.B, args.seed) for n, s in scored.items()},
@@ -514,10 +532,23 @@ def main(argv: list[str] | None = None, look_log: Path = LOOK_LOG, real_dir: Pat
         "per_unit": {"ids": list(gold), **{n: {"cols": s["cols"], "rows": s["stats"].tolist()}
                                            for n, s in scored.items()}},
     }
+    if sentence_by:
+        result["per_unit"]["sentence_by"] = sentence_by
+    if checked_by:
+        result["per_unit"]["checked_by"] = checked_by
     if any(sources):
         result["per_unit"]["source"] = sources
         result["by_source"] = by_source(args.component, scored, sources, sys_name,
                                         [n for n, _ in baselines], args.B, args.seed)
+    if args.component == "parser" and sentence_by and "author" in sentence_by:
+        # reported next to the pooled number, never decides the gate (ADR-0003, 2026-12-13f)
+        result["by_sentence_writer"] = by_source(args.component, scored, sentence_by, sys_name,
+                                                 [n for n, _ in baselines], args.B, args.seed)
+    if args.component == "parser":
+        speaker = ["speaker" if SPEAKER in map(canon_person, split.people) else "no_speaker" for split, _ in gold.values()]
+        if "speaker" in speaker:  # descriptive, never decides a gate (ADR-0003, 2026-12-14d)
+            parts = by_source(args.component, scored, speaker, sys_name, [n for n, _ in baselines], args.B, args.seed)
+            result["by_speaker"] = {k: {**v, "descriptive_only": True} for k, v in parts.items()}
     for name, _ in baselines:
         g = gains(args.component, scored[sys_name], scored[name], args.B, args.seed)
         result["gains"][f"{sys_name} - {name}"] = g
@@ -537,6 +568,14 @@ def _print_summary(result: dict, out_path: Path) -> None:
     print(f"{result['component']} n={result['n_units']} -> {out_path}")
     if "left_out_no_sentence" in result:
         print(f"  left out (no sentence/split in the label): {result['left_out_no_sentence']} bills")
+    if "labels_checked_by" in result:
+        by = result["labels_checked_by"]
+        print(f"  gold labels: {by.get('author', 0)} checked by the author, {by.get('ai-checked', 0)} accepted on "
+              "two matching AI readings" + (f", {by['unknown']} unknown" if by.get("unknown") else ""))
+    if "sentences_by" in result:
+        by = result["sentences_by"]
+        print(f"  sentences: {by.get('author', 0)} written by the author, {by.get('ai', 0)} AI-drafted"
+              + (f", {by['unknown']} unknown" if by.get("unknown") else ""))
     for name, m in result["systems"].items():
         v = m[p]
         print(f"  {name:>14}: {p} = {v['value']:.3f} [{v['ci_low']:.3f}, {v['ci_high']:.3f}]")
@@ -545,7 +584,11 @@ def _print_summary(result: dict, out_path: Path) -> None:
         print(f"  {name:>14}: gain = {v['value']:+.3f} [{v['ci_low']:+.3f}, {v['ci_high']:+.3f}]")
     for name, ok in result["pass_rule_met"].items():
         print(f"  pass rule vs {name}: {'met' if ok else 'NOT met'}")
-    for src, part in result.get("by_source", {}).items():
+    parts = [*result.get("by_source", {}).items(),
+             *((f"sentences by {who}", part) for who, part in result.get("by_sentence_writer", {}).items()),
+             *(({"speaker": "gold has Tôi", "no_speaker": "gold has no Tôi"}[k], part)
+               for k, part in result.get("by_speaker", {}).items())]
+    for src, part in parts:
         note = " (descriptive only)" if part["descriptive_only"] else ""
         for name, m in part["systems"].items():
             v = m[p]

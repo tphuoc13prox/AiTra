@@ -1,4 +1,4 @@
-"""Short label format for Phuoc's hand-written test sentences → SplitInstruction.
+"""Short label format for the labeled test and dev sentences → SplitInstruction.
 
 Writing SplitInstruction JSON by hand is slow and error-prone, so each label is one line of
 ``;``-separated parts. Item numbers are **1-based** here (as on the receipt); the converter

@@ -1,0 +1,6 @@
+{
+  "note": "The one place that names the Gate 3 candidate. gate3.ps1 and gate3_guard.py read it. Change it only before the code is locked for Gate 3, together with an amendment in docs/experiments/parser-ft-plan.md. Hashes are plain file SHA-256 from S3.",
+  "adapter": "D:\\AiTraData\\checkpoints\\parser\\ft2\\step-00740",
+  "adapter_model.safetensors": "9595bc1a4ae7e389010a26ede75a7e7b873b06c370a8c1f4fcea5dbf152a35b7",
+  "adapter_config.json": "cd21b9d945e6d26c3342af61760484d1b4437b6de1f46bc19fc6db401affa569"
+}

@@ -20,7 +20,7 @@ RECORD = {
     "sentence": "An với Bình chia lẩu, bia An 2 Bình 1",
     "split": {"people": ["An", "Bình"], "assignments": [
         {"item": 1, "people": ["An", "Bình"], "weights": [2, 1]}], "default_people": None, "treats": []},
-    "source": "web", "source_url": "https://example.test/pin/1",
+    "source": "web", "source_url": "https://example.test/pin/1", "sentence_by": "author",
 }
 
 
@@ -42,7 +42,17 @@ def test_check_record_warns_on_missing_source():
     r["source"] = "own"
     rec, errors, warnings = server.check_record(r, receipt_only=False)
     assert rec.source == "own" and warnings == []
+    assert server.check_record({**r, "source": "friend"}, receipt_only=False)[0].source == "friend"
     assert server.check_record({**r, "source": "pinterest"}, receipt_only=False)[0] is None
+
+
+def test_labeler_dropdown_offers_every_source():
+    import re
+
+    from aitra.eval.labels import SOURCES
+    html = (Path(server.__file__).parent / "index.html").read_text(encoding="utf-8")
+    select = re.search(r'<select id="source">(.*?)</select>', html, re.S).group(1)
+    assert re.findall(r'value="([^"]*)"', select) == ["", *SOURCES]
 
 
 def test_check_record_requires_receipt_unless_excluded():
@@ -93,6 +103,26 @@ def test_server_roundtrip(tmp_path):
         httpd.shutdown()
 
 
+def test_saving_an_ai_draft_unchanged_marks_it_reviewed(tmp_path):
+    httpd, base = _serve(tmp_path)
+    p = tmp_path / "labels" / "r01.json"
+    draft = {**RECORD, "label_format": "aitra-label/1", "image": "r01.jpg", "labeler": "ai-draft"}
+    del draft["sentence_by"]
+    p.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
+    try:
+        assert json.loads(urllib.request.urlopen(base + "/api/state").read())["images"][0]["status"] == "review"
+        before = load_label(p)
+        loaded = json.loads(urllib.request.urlopen(base + "/api/label?stem=r01").read())["record"]
+        assert loaded["labeler"] == "ai-draft"  # posted back as is: the server still sets the reviewer
+        code, res = _post(base + "/api/save", {"stem": "r01", "record": loaded})
+        after = load_label(p)
+        assert code == 200 and res["status"] == "complete" and after.labeler == "test"
+        assert after.sentence_by == "ai"  # the origin stays after the review
+        assert (after.receipt, after.sentence, after.split) == (before.receipt, before.sentence, before.split)
+    finally:
+        httpd.shutdown()
+
+
 def test_server_refuses_hashed_labels(tmp_path):
     from aitra.eval.manifest import build_manifest
     httpd, base = _serve(tmp_path)
@@ -118,5 +148,52 @@ def test_bare_receipt_draft_is_loaded(tmp_path):
     try:
         res = json.loads(urllib.request.urlopen(base + "/api/label?stem=r01").read())
         assert res["source"] == "draft" and res["record"]["receipt"]["total"] == 360000
+    finally:
+        httpd.shutdown()
+
+
+def test_sentence_origin_comes_from_the_draw_record_for_older_labels(tmp_path):
+    mdir = tmp_path / "manifests"
+    mdir.mkdir()
+    old = {k: v for k, v in RECORD.items() if k != "sentence_by"}
+    assert any("who wrote" in w for w in server.check_record(old, receipt_only=False)[2])
+    httpd, base = _serve(tmp_path, manifest_dir=mdir)
+    p = tmp_path / "labels" / "r01.json"
+    p.write_text(json.dumps({**old, "image": "r01.jpg", "labeler": "Phuoc"}, ensure_ascii=False), encoding="utf-8")
+    try:
+        def shown():
+            return json.loads(urllib.request.urlopen(base + "/api/label?stem=r01").read())["record"]["sentence_by"]
+        assert shown() is None
+        for draw, want in (({"drawn": [{"stem": "r01"}], "already_had_a_sentence": []}, "ai"),
+                           ({"drawn": [], "already_had_a_sentence": ["r01"]}, "author")):
+            (mdir / "e2e-draw.json").write_text(json.dumps(draw), encoding="utf-8")
+            assert shown() == want
+        _post(base + "/api/save", {"stem": "r01", "record": {**RECORD, "sentence_by": "ai"}})
+        assert shown() == "ai"  # the label's own field wins
+    finally:
+        httpd.shutdown()
+
+
+def test_next_goes_only_to_bills_waiting_for_review(tmp_path):
+    httpd, base = _serve(tmp_path)
+    no_sentence = {**RECORD, "image": "x.jpg", "sentence": None, "split": None, "sentence_by": None}
+    cases = {  # stem: (label on disk, status, todo)
+        "r02": ({**RECORD, "image": "x.jpg", "labeler": "ai-draft"}, "review", True),
+        "r03": ({**RECORD, "image": "x.jpg", "labeler": "ai-checked"}, "ai_checked", False),
+        "r04": ({**no_sentence, "labeler": "ai-checked"}, "ai_checked", False),
+        "r05": ({**no_sentence, "labeler": "ai-draft"}, "review", True),
+        "r06": ({**no_sentence, "labeler": "Phuoc"}, "partial", False),  # checked, not drawn for a sentence
+        "r07": ({**no_sentence, "labeler": "Phuoc", "source": None}, "partial", True),
+        "r08": ({**RECORD, "image": "x.jpg", "labeler": "Phuoc", "split": None}, "partial", True),
+    }
+    for stem, (rec, _, _) in cases.items():
+        (tmp_path / "images" / f"{stem}.jpg").write_bytes(stem.encode())
+        (tmp_path / "labels" / f"{stem}.json").write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    try:
+        st = json.loads(urllib.request.urlopen(base + "/api/state").read())
+        got = {i["stem"]: (i["status"], i["todo"]) for i in st["images"]}
+        assert got == {"r01": ("none", True), **{k: v[1:] for k, v in cases.items()}}
+        code, res = _post(base + "/api/save", {"stem": "r04", "record": cases["r04"][0]})
+        assert code == 200 and load_label(tmp_path / "labels" / "r04.json").labeler == "test"
     finally:
         httpd.shutdown()

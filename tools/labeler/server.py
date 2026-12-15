@@ -32,7 +32,8 @@ sys.path.insert(0, str(HERE.parents[1] / "src"))  # works without PYTHONPATH too
 
 from pydantic import ValidationError  # noqa: E402
 
-from aitra.eval.labels import IMAGE_EXTS, LABEL_FORMAT, LabelRecord  # noqa: E402
+from aitra.eval.labels import (  # noqa: E402
+    AI_CHECKED, E2E_DRAW, IMAGE_EXTS, LABEL_FORMAT, LabelRecord, read_sentence_origins, sentence_origin)
 from aitra.paths import REAL_DIR, RESULTS_DIR  # noqa: E402
 from aitra.schema import Receipt  # noqa: E402
 
@@ -86,16 +87,21 @@ class Store:
 
     def status(self, stem: str, frozen: set[Path]) -> dict:
         p = self.label_path(stem)
-        st = "none"
+        st, todo = "none", True  # todo: Phuoc still has something to do before the hash
         if p.exists():
             try:
                 rec = LabelRecord.model_validate_json(p.read_text(encoding="utf-8"))
-                st = "excluded" if rec.exclude else ("complete" if rec.complete and rec.source else "partial")
+                st = ("excluded" if rec.exclude else "review" if rec.awaiting_review
+                      else "ai_checked" if rec.checked_by == AI_CHECKED
+                      else "complete" if rec.complete and rec.source else "partial")
+                # a checked bill without a sentence is finished: only the drawn bills need one
+                todo = st == "review" or (st == "partial" and (
+                    rec.receipt is None or rec.source is None or bool(rec.sentence) != (rec.split is not None)))
             except (ValidationError, OSError):
                 st = "broken"
         elif self.drafts and self._draft_path(stem):
             st = "draft"
-        return {"status": st, "locked": p.resolve() in frozen}
+        return {"status": st, "todo": todo, "locked": p.resolve() in frozen}
 
     def _draft_path(self, stem: str) -> Path | None:
         p = self.drafts / f"{stem}.json"
@@ -105,7 +111,13 @@ class Store:
     def load(self, stem: str) -> dict:
         p = self.label_path(stem)
         if p.exists():
-            return {"source": "label", "record": json.loads(p.read_text(encoding="utf-8"))}
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            try:  # labels saved before sentence_by existed: show what the draw record says
+                known = read_sentence_origins(Path(self.manifest_dir) / E2E_DRAW) if self.manifest_dir else {}
+                raw["sentence_by"] = sentence_origin(stem, LabelRecord.model_validate(raw), known)
+            except ValidationError:
+                pass
+            return {"source": "label", "record": raw}
         if self.drafts and (d := self._draft_path(stem)):
             raw = json.loads(d.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and "label_format" not in raw and "items" in raw:
@@ -171,10 +183,12 @@ def check_record(raw: dict, receipt_only: bool) -> tuple[LabelRecord | None, lis
     if not receipt_only and not rec.exclude:
         if not rec.sentence:
             warnings.append("no split sentence yet")
+        elif rec.sentence_by is None:
+            warnings.append("choose who wrote the sentence ('Người viết câu'): needed before hashing")
         if rec.split is None:
             warnings.append("no split instruction yet")
         if rec.source is None:
-            warnings.append("no source yet (own/web): needed before hashing")
+            warnings.append("no source yet (own/friend/web): needed before hashing")
     return (None if errors else rec), errors, warnings
 
 
@@ -260,7 +274,7 @@ def make_handler(store: Store, cfg: dict):
                                        "warnings": []}, 409)
                 if errors:
                     return self._json({"ok": False, "errors": errors, "warnings": warnings}, 422)
-                rec.labeler = rec.labeler or cfg["labeler"]
+                rec.labeler = cfg["labeler"]  # whoever saves here has reviewed it; replaces "ai-draft"
                 store.save(stem, image, rec)
                 return self._json({"ok": True, "errors": [], "warnings": warnings,
                                    **store.status(stem, store.frozen())})

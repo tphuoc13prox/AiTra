@@ -200,9 +200,40 @@ def test_module_cache_attribute_is_reset_without_unload_hook(monkeypatch):
     assert mod._READER is None and not e.loaded
 
 
+class OutOfMemoryError(RuntimeError):
+    """Same class name as torch.OutOfMemoryError."""
+
+
+def oom_until(ok_when):
+    def fn(*_):
+        if not ok_when():
+            raise OutOfMemoryError("CUDA out of memory")
+        return LAU
+    return fn
+
+
+def test_gpu_oom_unloads_the_other_model_and_retries():
+    m = ModelManager(4.5, free_gib=lambda: None, release=lambda: None)
+    other = Engine("llm", fn=lambda: "x", gib=2)
+    m.call(other)
+    out, timing = m.call(Engine("vlm", fn=oom_until(lambda: "llm" not in m._loaded), gib=2))
+    assert out is LAU and timing.unloaded == ["llm"]
+
+
+def test_reader_out_of_memory_does_not_blame_the_photo(tmp_path):
+    engines = Engines([Engine("vlm", fn=oom_until(lambda: False), gib=2)], [],
+                      ModelManager(4.5, free_gib=lambda: None, release=lambda: None))
+    with pytest.raises(ReadError, match="thiếu bộ nhớ GPU"):
+        pipeline.read(engines, tmp_path)
+    engines.readers.append(Engine("ocr", fn=lambda _: LAU))
+    out = pipeline.read(engines, tmp_path)
+    assert out.engine == "ocr" and "OutOfMemoryError" in out.attempts[0].error
+
+
 def test_known_model_specs_have_sizes():
     e = Engine("vlm", spec="aitra.reader.infer:read_receipt")
-    assert e.is_model and e.gib == 3.0 and e.cache_attr == "_READER" and not e.loaded
+    assert e.is_model and e.gib == 2.4 and e.cache_attr == "_READER" and not e.loaded
+    assert e.gib + Engine("llm", spec="aitra.parser.infer:parse_split").gib <= 4.5  # both stay loaded by default
 
 
 def test_model_calls_run_one_at_a_time():
@@ -231,9 +262,13 @@ def test_model_calls_run_one_at_a_time():
 
 
 def test_rules_parser_adapter():
-    instr = app_engines.rules_parser("Phước lẩu thái, Khôi bia tiger, còn lại chia đều Phước Khôi Nam", LAU.items)
-    assert instr.people == ["Phước", "Khôi", "Nam"]
+    instr = app_engines.rules_parser("Phước lẩu thái, Khôi bia tiger, còn lại chia đều", LAU.items)
+    assert instr.people == ["Phước", "Khôi"]
     assert {a.item: a.people for a in instr.assignments} == {0: ["Phước"], 1: ["Khôi"]}
+    # rules_v3: a name of several words is one person (v2 read four people here)
+    instr = app_engines.rules_parser("Huy Sơn lẩu thái, Lan Anh bia tiger, còn lại chia đều", LAU.items)
+    assert instr.people == ["Huy Sơn", "Lan Anh"]
+    assert {a.item: a.people for a in instr.assignments} == {0: ["Huy Sơn"], 1: ["Lan Anh"]}
     with pytest.raises(ParseError, match="tên"):
         app_engines.rules_parser("chia đều nha", LAU.items)
 

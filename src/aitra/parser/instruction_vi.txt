@@ -1,0 +1,1 @@
+Đọc danh sách các món ăn kèm quy tắc chia tiền đã cho, cho tôi biết mỗi người đã ăn những món nào, ai bao (bao những phần nào) dưới dạng JSON theo đúng mẫu khóa bên dưới, chỉ được trả JSON

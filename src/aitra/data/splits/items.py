@@ -16,10 +16,12 @@ from aitra.parser.rules import is_drink
 from aitra.schema import Receipt
 
 
-def load_receipt_item_lists(folder: Path) -> list[list[tuple[str, float]]]:
-    """(name, printed quantity) per line, one list per receipt."""
+def load_receipt_item_lists(folder: Path, ids: set[str] | None = None) -> list[list[tuple[str, float]]]:
+    """(name, printed quantity) per line, one list per receipt; only files whose stem is in ``ids`` if given."""
     lists = []
     for f in sorted(Path(folder).rglob("*.json")):
+        if ids is not None and f.stem not in ids:
+            continue
         try:
             r = Receipt.model_validate_json(f.read_text(encoding="utf-8"))
         except ValueError:

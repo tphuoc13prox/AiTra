@@ -196,3 +196,14 @@ def test_checker_uses_hash_rules_and_flags_forgotten_xn(tmp_path, capsys):
     assert "row bad: item 1: one person counted 2" in out
     assert "row ok1" not in out and "row ok2" not in out
     assert "câu" not in out and "Phước" not in out  # ids and reasons only
+
+
+def test_invariants_reject_new_number_or_money_token():
+    # Amendment 2026-12-11: a paraphrase may not add an amount the computed split could contradict.
+    patterns, joiners = parse_seeds("#joiners: +\nbao_nuoc\t{A} bao nước")
+    ex = sample_example(random.Random(5), patterns, joiners, ["Phước"], ["Phở bò", "Trà đá"])
+    assert check_invariants(ex.sentence + " nha", ex).ok
+    for extra in (", mỗi người 50k", ", 20% tip", ", năm chục nghìn", ", 30 nghin"):
+        inv = check_invariants(ex.sentence + extra, ex)
+        assert not inv.ok and any("new number/money" in r for r in inv.reasons), extra
+    assert check_invariants(ex.sentence + " cho đông vui", ex).ok  # "đông" is not "đồng"

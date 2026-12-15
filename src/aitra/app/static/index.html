@@ -51,7 +51,8 @@
   .upload img { max-height: 220px; max-width: 100%; border-radius: 8px; }
   .upload input { display: none; }
   select, input, textarea {
-    font: inherit; color: var(--text); background: var(--input); border: 1px solid var(--line);
+    /* 16px or more: iOS Safari zooms the page when a smaller field gets focus */
+    font: inherit; font-size: 16px; color: var(--text); background: var(--input); border: 1px solid var(--line);
     border-radius: 8px; padding: 8px 10px; min-height: 40px; width: 100%;
   }
   textarea { min-height: 76px; resize: vertical; }
@@ -64,9 +65,10 @@
   .suggest p { margin: 0 0 8px; }
   table { width: 100%; border-collapse: collapse; font-size: 15px; }
   td { padding: 4px 2px; vertical-align: middle; }
-  td.qty { width: 56px; }
-  td.amt { width: 120px; }
-  td input { padding: 6px 8px; min-height: 38px; }
+  td.qty { width: 54px; }
+  td.amt { width: 108px; }
+  td.del { width: 36px; }
+  td input { padding: 6px 7px; min-height: 42px; }
   td.qty input { text-align: center; }
   td.amt input { text-align: right; font-variant-numeric: tabular-nums; }
   tr.suspect td input { border-color: var(--warn); background: var(--warn-soft); }
@@ -76,6 +78,47 @@
   .vatinc input { width: auto; min-height: 0; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
   .chip { font-size: 13px; padding: 6px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--text); border: 0; min-height: 0; font-weight: 500; }
+  button.icon { background: transparent; color: var(--muted); padding: 0; width: 36px; min-height: 42px; font-size: 20px; font-weight: 400; }
+  button.link { background: transparent; color: var(--accent); padding: 6px 4px; min-height: 36px; font-size: 14px; text-decoration: underline; text-underline-offset: 3px; }
+  tr.hint td { padding: 0 2px 6px; font-size: 13px; color: var(--warn); }
+  .undo { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; color: var(--muted); margin-top: 6px; }
+  .sums { font-size: 14px; color: var(--muted); margin-top: 8px; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; font-variant-numeric: tabular-nums; }
+  .sums .bad { color: var(--warn); font-weight: 600; }
+  .photo { margin-bottom: 10px; background: var(--card); }
+  .photo[open] { position: sticky; top: 0; z-index: 2; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .photo summary { color: var(--accent); font-size: 14px; padding: 8px 0; cursor: pointer; }
+  .photo div { max-height: 36vh; overflow: auto; border-radius: 8px; }
+  .photo img { width: 100%; display: block; }
+  .photo img.zoom { width: 220%; }
+  .understood { font-size: 14px; color: var(--muted); margin: 12px 0 0; padding: 0; list-style: none; }
+  .understood b { color: var(--text); font-weight: 600; }
+  .who { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+  .who button { min-height: 40px; padding: 6px 14px; border-radius: 999px; font-size: 15px; font-weight: 500; background: transparent; color: var(--muted); border: 1px solid var(--line); }
+  .who button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); border-color: var(--accent); font-weight: 600; }
+  .who button .x { color: var(--muted); margin-left: 6px; }
+  .plan-line { border-top: 1px solid var(--line); }
+  .plan-line summary { list-style: none; cursor: pointer; padding: 10px 0; display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+  .plan-line summary::-webkit-details-marker { display: none; }
+  .plan-line summary .owners { text-align: right; color: var(--accent); font-weight: 600; }
+  .plan-line summary .unsaid { display: block; font-size: 13px; color: var(--warn); }
+  .plan-line summary .owners.rest { color: var(--muted); font-weight: 400; }
+  .counts { display: grid; grid-template-columns: 1fr 72px; gap: 6px; align-items: center; margin: 4px 0 8px; }
+  .counts input { text-align: center; }
+  .ask { border: 1px solid var(--warn); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; font-size: 15px; }
+  .bill { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+  .bill .head { display: flex; gap: 8px; align-items: center; }
+  .bill .head input { font-weight: 600; min-width: 0; }
+  .bill .head .total { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .money-row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+  .money-row select { flex: 1 1 0; min-width: 0; padding-left: 6px; padding-right: 2px; }
+  .money-row input { flex: 0 0 108px; width: 108px; text-align: right; font-variant-numeric: tabular-nums; }
+  .money-row input.wide { flex: 1 1 auto; width: auto; min-width: 0; text-align: left; }
+  .money-row .arrow { color: var(--muted); }
+  h3 { font-size: 15px; margin: 18px 0 4px; }
+  .gap { font-size: 14px; margin-top: 8px; }
+  .gap.ok { color: var(--ok); }
+  .gap.bad { color: var(--warn); font-weight: 600; }
+  .settle { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); padding: 10px 0; }
   .person { border-bottom: 1px solid var(--line); padding: 10px 0; }
   .person:last-child { border-bottom: 0; }
   .person summary { display: flex; justify-content: space-between; align-items: baseline; cursor: pointer; list-style: none; color: var(--text); font-size: 16px; }
@@ -83,6 +126,7 @@
   .amount { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
   .breakdown { font-size: 14px; color: var(--muted); margin-top: 6px; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; font-variant-numeric: tabular-nums; }
   .meta { font-size: 13px; color: var(--muted); margin-top: 10px; }
+  @media (max-width: 420px) { main { padding: 12px 10px 48px; } .card { padding: 14px 12px; } }
   .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; }
   @keyframes spin { to { transform: rotate(360deg); } }
 </style>
@@ -93,11 +137,12 @@
     <h1>Ai<span>Tra</span></h1>
     <div class="engines" id="engines"></div>
   </header>
+  <div id="model-status" class="hidden" role="status"></div>
 
   <section class="card" id="step-photo">
     <h2>1 · Ảnh hóa đơn</h2>
     <label class="upload" id="upload">
-      <input type="file" id="file" accept="image/*" capture="environment">
+      <input type="file" id="file" accept="image/jpeg,image/png,image/webp">
       <span id="upload-hint">Chạm để chụp hoặc chọn ảnh</span>
       <img id="preview" class="hidden" alt="Ảnh hóa đơn">
     </label>
@@ -112,285 +157,56 @@
   <section class="card hidden" id="step-receipt">
     <h2>2 · Kiểm tra hóa đơn</h2>
     <div class="meta" id="read-info"></div>
-    <div id="check-banner"></div>
+    <details class="photo hidden" id="photo">
+      <summary>Xem ảnh để so (chạm vào ảnh để phóng to)</summary>
+      <div><img id="photo-img" alt="Ảnh hóa đơn"></div>
+    </details>
+    <div id="check-banner" role="status"></div>
     <div id="suggest" class="suggest hidden"></div>
-    <table>
+    <table id="receipt-table">
       <tbody id="items"></tbody>
       <tbody id="totals"></tbody>
     </table>
-    <div class="row" style="margin-top:10px">
-      <button id="add-line" class="secondary small">+ Thêm dòng</button>
-    </div>
+    <div id="undo" class="undo hidden"></div>
+    <div id="sums" class="sums"></div>
   </section>
 
   <section class="card hidden" id="step-sentence">
     <h2>3 · Ai trả gì?</h2>
     <textarea id="sentence" placeholder="Ví dụ: Phước, Khôi, Nam chia đều, Nam bao"></textarea>
     <div class="chips" id="chips"></div>
-    <button id="split-btn" style="width:100%">Chia tiền</button>
+    <div id="sentence-msg" class="hidden" role="alert"></div>
+    <button id="split-btn" style="width:100%">Tiếp: xem ai chia món nào</button>
+  </section>
+
+  <section class="card hidden" id="step-plan">
+    <h2>4 · Ai chia món nào</h2>
+    <div id="plan"></div>
+    <div id="calc-msg" class="hidden" role="alert"></div>
+    <button id="calc-btn" style="width:100%;margin-top:14px">Đúng rồi, tính tiền</button>
   </section>
 
   <section class="card hidden" id="step-result">
-    <h2>4 · Mỗi người trả</h2>
+    <h2>5 · Mỗi người trả</h2>
     <div id="result"></div>
+    <button id="save-bill" class="secondary" style="width:100%;margin-top:14px">Lưu vào sổ nhiều bill</button>
+  </section>
+
+  <section class="card hidden" id="step-ledger">
+    <h2>Sổ nhiều bill</h2>
+    <div id="bills"></div>
+    <button id="next-bill" class="secondary" style="width:100%">+ Thêm bill khác</button>
+    <h3>Đã chuyển cho nhau</h3>
+    <div id="transfers"></div>
+    <button id="add-transfer" class="link">+ Thêm khoản đã chuyển</button>
+    <h3>Người trong sổ</h3>
+    <div id="people"></div>
+    <h3>Ai chuyển cho ai</h3>
+    <div id="settle"></div>
+    <button id="clear-ledger" class="link" style="color:var(--err)">Xóa cả sổ</button>
   </section>
 </main>
 
-<script>
-"use strict";
-const $ = (id) => document.getElementById(id);
-const vnd = (n) => new Intl.NumberFormat("vi-VN").format(Math.round(n)) + " ₫";
-const vnd2 = (n) => new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 }).format(n) + " ₫";
-
-function h(tag, attrs = {}, ...children) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === "class") el.className = v;
-    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
-    else if (v === true) el.setAttribute(k, "");
-    else if (v !== false && v != null) el.setAttribute(k, v);
-  }
-  for (const c of children.flat()) if (c != null) el.append(c);
-  return el;
-}
-
-const state = { receipt: null, check: null, file: null };
-
-async function api(path, opts = {}) {
-  const res = await fetch(path, opts);
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const d = body.detail;
-    throw new Error(typeof d === "string" ? d : (Array.isArray(d) ? d.map((e) => e.msg).join("; ") : `Lỗi ${res.status}`));
-  }
-  return body;
-}
-const postJSON = (path, data) =>
-  api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
-
-function busy(btn, on, label) {
-  if (on) { btn.dataset.label = btn.textContent; btn.disabled = true; btn.replaceChildren(h("span", { class: "spinner" }), " " + label); }
-  else { btn.disabled = false; btn.textContent = btn.dataset.label; }
-}
-
-function showError(where, msg) {
-  where.replaceChildren(h("div", { class: "banner err" }, msg));
-}
-
-// ---------------------------------------------------------------- step 1
-$("file").addEventListener("change", (e) => {
-  const f = e.target.files[0];
-  state.file = f || null;
-  $("read-btn").disabled = !f;
-  if (f) {
-    $("preview").src = URL.createObjectURL(f);
-    $("preview").classList.remove("hidden");
-    $("upload-hint").classList.add("hidden");
-  }
-});
-
-$("read-btn").addEventListener("click", async () => {
-  if (!state.file) return;
-  const btn = $("read-btn");
-  busy(btn, true, "Đang đọc…");
-  try {
-    const fd = new FormData();
-    fd.append("image", state.file);
-    const r = await api("/api/read", { method: "POST", body: fd });
-    loadReceipt(r.receipt, r.check, engineLine("Đọc bởi", r));
-  } catch (e) {
-    $("step-receipt").classList.remove("hidden");
-    showError($("check-banner"), e.message);
-  } finally { busy(btn, false); }
-});
-
-$("demo-btn").addEventListener("click", async () => {
-  const r = await api(`/api/demo/${encodeURIComponent($("demo").value)}`);
-  loadReceipt(r.receipt, r.check, null);
-});
-
-// ---------------------------------------------------------------- step 2
-// "Đọc bởi ocr (vlm lỗi) · 1.234 ms" — which engine answered, and any engine that failed first.
-function engineLine(label, r) {
-  const failed = (r.attempts || []).filter((a) => !a.ok).map((a) => a.engine);
-  const ms = Object.entries(r.timings_ms || {}).filter(([k, v]) => k !== "load" && v > 0)
-    .map(([, v]) => v).reduce((a, b) => a + b, 0);
-  return `${label} ${tag(r.engine)}` + (failed.length ? ` (dự phòng: ${failed.map(tag).join(", ")} lỗi)` : "")
-    + ` · ${Math.round(ms)} ms` + (r.timings_ms?.load ? ` (nạp model ${Math.round(r.timings_ms.load)} ms)` : "");
-}
-const tag = (n) => (n === "stub" ? "mẫu (stub)" : n.includes(":") ? n.split(":")[0].split(".").pop() : n);
-
-function loadReceipt(receipt, check, readInfo) {
-  state.receipt = receipt;
-  state.check = check;
-  $("read-info").textContent = readInfo || "";
-  $("step-receipt").classList.remove("hidden");
-  $("step-sentence").classList.remove("hidden");
-  $("step-result").classList.add("hidden");
-  renderReceipt();
-  $("step-receipt").scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-const FIELD_LABELS = {
-  subtotal: "Tạm tính", discount: "Giảm giá", service_fee: "Phí phục vụ", vat: "VAT", total: "Tổng cộng",
-  vat_included: "VAT đã gồm trong giá", missing_item: "Dòng bị thiếu",
-};
-
-function suspectText(s) {
-  const r = state.receipt;
-  if (s.field === "item") return `Dòng “${r.items[s.index].name}” có thể bị đọc sai: ${vnd(s.current)} → ${vnd(s.suggested)}?`;
-  if (s.field === "missing_item") return `Có thể thiếu một dòng trị giá ${vnd(s.suggested)}.`;
-  if (s.field === "vat_included") return s.suggested ? "Có thể VAT đã gồm trong giá món?" : "Có thể VAT chưa gồm trong giá món (phải cộng thêm)?";
-  return `${FIELD_LABELS[s.field]} có thể bị đọc sai: ${vnd(s.current)} → ${vnd(s.suggested)}?`;
-}
-
-function applySuspect(s) {
-  const r = state.receipt;
-  if (s.field === "item") r.items[s.index].amount = s.suggested;
-  else if (s.field === "missing_item") r.items.push({ name: "(dòng chưa đọc được)", quantity: 1, unit_price: null, amount: s.suggested });
-  else r[s.field] = s.suggested;
-  recheck();
-}
-
-function renderCheck() {
-  const c = state.check;
-  const banner = $("check-banner");
-  const sug = $("suggest");
-  if (c.ok) {
-    banner.replaceChildren(h("div", { class: "banner ok" }, "✓ Các con số trên hóa đơn khớp nhau."));
-    sug.classList.add("hidden");
-    return;
-  }
-  const parts = [];
-  if (c.subtotal_diff !== null && Math.abs(c.subtotal_diff) > c.tolerance) parts.push(`tạm tính lệch ${vnd(c.subtotal_diff)}`);
-  if (Math.abs(c.total_diff) > c.tolerance) parts.push(`tổng cộng lệch ${vnd(c.total_diff)}`);
-  const top = c.suspects[0];
-  const advice = top && top.full_fix ? "Hãy sửa dòng bị đọc sai."
-    : "Nhiều chỗ có thể bị đọc sai: hãy so từng dòng với ảnh, hoặc chụp lại ảnh rõ hơn.";
-  banner.replaceChildren(h("div", { class: "banner warn" }, `⚠ Hóa đơn chưa khớp: ${parts.join(", ")}. ${advice}`));
-  if (!top) { sug.classList.add("hidden"); return; }
-  const others = c.suspects.slice(1, 3);
-  sug.replaceChildren(
-    h("p", {}, suspectText(top)),
-    h("div", { class: "row" },
-      h("button", { class: "small", onclick: () => applySuspect(top) }, "Sửa theo gợi ý"),
-      others.map((s) => h("button", { class: "secondary small", onclick: () => applySuspect(s), title: suspectText(s) },
-        s.field === "item" ? `Hay “${state.receipt.items[s.index].name}”?` : `Hay ${FIELD_LABELS[s.field]}?`)),
-    ),
-  );
-  sug.classList.remove("hidden");
-}
-
-function numInput(value, onchange, attrs = {}) {
-  return h("input", {
-    type: "number", inputmode: "numeric", min: "0", step: "1", value: value ?? "",
-    onchange: (e) => onchange(e.target.value === "" ? null : Math.max(0, Math.round(Number(e.target.value)))),
-    ...attrs,
-  });
-}
-
-function renderReceipt() {
-  const r = state.receipt;
-  const suspectIdx = new Set((state.check?.suspects || []).slice(0, 1).filter((s) => s.field === "item").map((s) => s.index));
-  const suspectField = new Set((state.check?.suspects || []).slice(0, 1).map((s) => s.field));
-  $("items").replaceChildren(
-    ...r.items.map((it, i) => h("tr", { class: suspectIdx.has(i) ? "suspect" : "" },
-      h("td", {}, h("input", { value: it.name, "aria-label": "Tên món", onchange: (e) => { it.name = e.target.value || "?"; recheck(); } })),
-      h("td", { class: "qty" }, h("input", { value: it.quantity, inputmode: "decimal", "aria-label": "Số lượng",
-        onchange: (e) => { const q = Number(e.target.value.replace(",", ".")); if (q > 0) it.quantity = q; recheck(); } })),
-      h("td", { class: "amt" }, numInput(it.amount, (v) => { it.amount = v ?? 0; recheck(); }, { "aria-label": "Thành tiền" })),
-    )),
-  );
-  const row = (field, cls = "") => h("tr", { class: (suspectField.has(field) ? "suspect " : "") + cls },
-    h("td", { class: "label", colspan: "2" }, FIELD_LABELS[field],
-      field === "vat" ? h("label", { class: "vatinc" },
-        h("input", { type: "checkbox", checked: r.vat_included, onchange: (e) => { r.vat_included = e.target.checked; recheck(); } }),
-        "đã gồm trong giá") : null),
-    h("td", { class: "amt" }, numInput(r[field], (v) => {
-      r[field] = field === "subtotal" ? v : (v ?? 0); recheck();
-    }, { "aria-label": FIELD_LABELS[field] })),
-  );
-  $("totals").replaceChildren(row("subtotal", "sep"), row("discount"), row("service_fee"), row("vat"), row("total", "sep"));
-  renderCheck();
-}
-
-let recheckSeq = 0;
-async function recheck() {
-  const seq = ++recheckSeq;
-  try {
-    const c = await postJSON("/api/check", state.receipt);
-    if (seq !== recheckSeq) return;
-    state.check = c;
-  } catch (e) {
-    showError($("check-banner"), e.message);
-    return;
-  }
-  renderReceipt();
-}
-
-$("add-line").addEventListener("click", () => {
-  state.receipt.items.push({ name: "Món mới", quantity: 1, unit_price: null, amount: 0 });
-  recheck();
-});
-
-// ---------------------------------------------------------------- step 3
-const EXAMPLES = ["Phước, Khôi, Nam chia đều", "Phước, Khôi, Nam, Linh chia đều, Nam bao"];
-$("chips").replaceChildren(...EXAMPLES.map((t) => h("button", { class: "chip", onclick: () => { $("sentence").value = t; } }, t)));
-
-$("split-btn").addEventListener("click", async () => {
-  const sentence = $("sentence").value.trim();
-  const out = $("result");
-  $("step-result").classList.remove("hidden");
-  if (!sentence) { showError(out, "Hãy viết một câu: ai đi ăn, ai trả món nào, ai bao."); return; }
-  const btn = $("split-btn");
-  busy(btn, true, "Đang chia…");
-  try {
-    const r = await postJSON("/api/split", { receipt: state.receipt, sentence });
-    renderResult(r);
-  } catch (e) {
-    showError(out, e.message);
-  } finally { busy(btn, false); }
-  $("step-result").scrollIntoView({ behavior: "smooth", block: "start" });
-});
-
-function renderResult(r) {
-  const res = r.result;
-  const ins = r.instruction;
-  const people = res.shares.map((s) => h("details", { class: "person" },
-    h("summary", {}, h("span", {}, s.person), h("span", { class: "amount" }, vnd(s.amount))),
-    h("div", { class: "breakdown" },
-      h("span", {}, "Phần món"), h("span", {}, vnd(s.items)),
-      s.discount ? [h("span", {}, "Giảm giá"), h("span", {}, "−" + vnd(s.discount))] : null,
-      s.service_fee ? [h("span", {}, "Phí phục vụ"), h("span", {}, vnd(s.service_fee))] : null,
-      s.vat ? [h("span", {}, "VAT"), h("span", {}, vnd(s.vat))] : null,
-      h("span", {}, "Chính xác"), h("span", {}, vnd2(s.exact)),
-    ),
-  ));
-  const treats = ins.treats.map((t) => `${t.payer} bao` + (t.covers ? ` ${t.covers.join(", ")}` : "") + (t.items ? " (một số món)" : ""));
-  const understood = `Hiểu là: ${ins.people.join(", ")}` + (treats.length ? ` · ${treats.join("; ")}` : "");
-  const diff = res.rounding_diff;
-  const nodes = [
-    r.check.ok ? null : h("div", { class: "banner warn" }, "Hóa đơn chưa khớp — đang chia theo tổng in trên hóa đơn."),
-    ...people,
-    h("div", { class: "meta" }, `Tổng hóa đơn ${vnd(res.total)} · làm tròn ${diff >= 0 ? "+" : "−"}${vnd(Math.abs(diff))}`),
-    h("div", { class: "meta" }, understood),
-    h("div", { class: "meta" }, engineLine("Hiểu câu bởi", r)),
-  ];
-  $("result").replaceChildren(...nodes.filter(Boolean));
-}
-
-// ---------------------------------------------------------------- init
-(async () => {
-  try {
-    const hlth = await api("/api/health");
-    const chain = (es) => es.map((e) => tag(e.name)).join(" → ");
-    $("engines").textContent = `đọc: ${chain(hlth.readers)} · hiểu câu: ${chain(hlth.parsers)}`;
-    const demos = await api("/api/demo");
-    $("demo").replaceChildren(...demos.map((d) => h("option", { value: d.name }, d.label)));
-  } catch (e) {
-    $("engines").textContent = "không kết nối được máy chủ";
-  }
-})();
-</script>
+<script src="/app.js"></script>
 </body>
 </html>

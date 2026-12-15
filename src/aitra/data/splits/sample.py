@@ -12,15 +12,57 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from aitra.data.splits.families import FAMILIES, Fill, Partial
 from aitra.data.splits.seeds import ROLES, SLOT_RE, SeedPattern
-from aitra.parser.rules import NUMBER_WORDS, PHRASES, STOPWORDS, UNITS, is_drink
-from aitra.parser.text import fold, tokenize
+from aitra.parser.rules import DRINK_HEADS, NUMBER_WORDS, PHRASES, STOPWORDS, UNITS, is_drink
+from aitra.parser.text import fold, has_diacritics, tokenize, tokens_equal
 from aitra.schema import SplitInstruction, Treat
 
 MAIN_FAMILIES = ("deu", "rieng", "con_lai", "sl", "sl_le", "nhom", "tru")
 TREAT_FAMILIES = ("bao", "bao_mon", "bao_nuoc", "tra_phan")
+
+# Amendment 2026-12-10, note 2: a drink-only treat's truth depends on is_drink() over noisy menu
+# names, and S2's catalog has no drink/food category. So a bao_nuoc fill is drawn only on a receipt
+# where every item is classified with confidence: a drink (is_drink, no food word) or a clear food
+# (a food word, no drink word anywhere in the name). Anything else makes the receipt ambiguous.
+FOOD_WORDS = (
+    "cơm", "phở", "bún", "mì", "mỳ", "miến", "hủ tiếu", "cháo", "lẩu", "gà", "bò", "heo", "lợn", "cá", "tôm",
+    "mực", "cua", "ghẹ", "ốc", "sò", "nghêu", "hàu", "lươn", "ếch", "dê", "vịt", "sườn", "thịt", "chả", "nem",
+    "gỏi", "rau", "cải", "nấm", "đậu hũ", "đậu phụ", "trứng", "bánh", "xôi", "canh", "súp", "lòng", "khoai",
+    "bắp", "kem", "salad", "pizza", "burger", "steak", "sushi", "sashimi", "kimbap", "ramen", "udon", "chicken",
+    "beef", "pork", "fish", "rice", "noodle", "noodles", "soup", "fries", "cake", "bread", "shrimp", "squid",
+    "frog", "hotpot",
+)
+
+
+def _has_phrase(name: str, phrases) -> bool:
+    toks = [t for t in tokenize(name) if t.is_word]
+    acc = has_diacritics(name)
+    for ph in phrases:
+        parts = ph.split()
+        for i in range(len(toks) - len(parts) + 1):
+            if all(tokens_equal(toks[i + k], parts[k], acc) for k in range(len(parts))):
+                return True
+    return False
+
+
+@lru_cache(maxsize=None)
+def item_kind(name: str) -> str | None:
+    """'drink' | 'food' | None (not sure)."""
+    food = _has_phrase(name, FOOD_WORDS)
+    if is_drink(name):
+        return None if food else "drink"
+    if food and not _has_phrase(name, DRINK_HEADS):
+        return "food"
+    return None
+
+
+def _n_rest(pattern: str) -> bool:
+    """'{N} người còn lại' (N = the remaining people), as opposed to 'phần còn lại chia {N} người'."""
+    f = " ".join(fold(pattern).lower().split())
+    return any(k in f for k in ("{n} nguoi con lai", "{n} con lai", "{n} nguoi kia", "{n} ban con lai"))
 
 
 @dataclass
@@ -83,6 +125,9 @@ def _composition(rng: random.Random, total: int, k: int) -> list[int]:
     return [b - a for a, b in zip(bounds, bounds[1:])]
 
 
+SL_EQUAL_REDRAW = 0.8
+
+
 def _choose_counts(rng: random.Random, family: str, k: int, quantity: float, free_quantity: bool) -> tuple[list[int], float]:
     """Counts for sl (cover the line) or sl_le (less than the line), and the line's quantity."""
     if free_quantity:
@@ -97,7 +142,15 @@ def _choose_counts(rng: random.Random, family: str, k: int, quantity: float, fre
     if family == "sl":
         if q < k:
             raise SampleError("line quantity below the number of people")
-        return _composition(rng, q, k), float(q)
+        counts = _composition(rng, q, k)
+        # Equal counts covering the line are canonically an equal split: no count signal. Keep only
+        # about 1 in 5 of them (Amendment 2026-12-10, round 3), so most sl fills are unequal.
+        if k > 1 and len(set(counts)) == 1 and rng.random() < SL_EQUAL_REDRAW:
+            if q == k:
+                raise SampleError("only an equal split fits this line")
+            while len(set(counts)) == 1:
+                counts = _composition(rng, q, k)
+        return counts, float(q)
     if q <= k:
         raise SampleError("line quantity too small for a partial count")
     return _composition(rng, rng.randint(k, q - 1), k), float(q)
@@ -113,6 +166,20 @@ def _join(rng: random.Random, parts: list[str], joiners: list[str]) -> str:
 
 class SampleError(ValueError):
     pass
+
+
+class DrinkReceiptError(SampleError):
+    """A drink-only treat was drawn on a receipt with an unclassified item; retry with ``chosen``."""
+
+    def __init__(self, chosen):
+        super().__init__("bao_nuoc needs every item classified as drink or food")
+        self.chosen = chosen
+
+
+def drink_safe(items: list[str]) -> bool:
+    """Every item classified with confidence, and at least one drink (bao_nuoc can be filled)."""
+    kinds = [item_kind(n) for n in items]
+    return all(kinds) and "drink" in kinds
 
 
 def _fill_one(
@@ -172,8 +239,13 @@ def _fill_one(
         if slot == "NGUOI":
             return _join(rng, rng.sample(table, len(table)), joiners)
         if slot == "N":
-            numbers.append(str(len(table)))
-            return str(len(table))
+            # Amendment 2026-12-10, note 3: "{N} người còn lại" counts the people other than the
+            # line's named roles (payer, covered person...); N < 2 makes no sense in any line.
+            n = len(table) - (len(set(p.roles)) if _n_rest(p.pattern) else 0)
+            if n < 2:
+                raise SampleError("{N} would be below 2")
+            numbers.append(str(n))
+            return str(n)
         if slot == "MON" or slot.startswith("MON_"):
             idxs = fill.mon if slot == "MON" else fill.mon_role[slot[4:]]
             ms = []
@@ -198,6 +270,7 @@ def sample_example(
     items: list[str],
     quantities: list[float] | None = None,
     p_combo: float = 0.35,
+    chosen: list[SeedPattern] | None = None,
 ) -> Example:
     """One synthetic pair: a main-family pattern, sometimes followed by a treat pattern.
 
@@ -208,15 +281,21 @@ def sample_example(
     qs = [1.0] * len(items) if quantities is None else [float(q) for q in quantities]
     main = [p for p in patterns if p.family in MAIN_FAMILIES] or patterns
     treats = [p for p in patterns if p.family in TREAT_FAMILIES]
-    chosen = [rng.choice(main)]
-    if treats and chosen[0].family in MAIN_FAMILIES and rng.random() < p_combo:
-        chosen.append(rng.choice(treats))
+    if chosen is None:
+        chosen = [rng.choice(main)]
+        if treats and chosen[0].family in MAIN_FAMILIES and rng.random() < p_combo:
+            chosen.append(rng.choice(treats))
+    if any(FAMILIES[p.family].needs_drink for p in chosen) and not drink_safe(items):
+        raise DrinkReceiptError(list(chosen))
 
     roles = sorted({r for p in chosen for r in p.roles})
     has_nguoi = any("NGUOI" in p.slots for p in chosen)
+    # A head count, or a treat line on its own (only in seed selection fills: "share the rest"),
+    # implies a table beyond the named roles.
+    has_n = any("N" in p.slots for p in chosen) or all(p.family in TREAT_FAMILIES for p in chosen)
     has_names = bool(roles) or has_nguoi
-    n_people = len(roles) + (rng.randint(0, 3) if has_nguoi else 0)
-    if has_nguoi:
+    n_people = len(roles) + (rng.randint(0, 3) if has_nguoi or has_n else 0)
+    if has_nguoi or has_n:
         n_people = max(n_people, 2)
         if any(p.family in {"tru", "nhom"} for p in chosen):
             n_people = max(n_people, len(roles) + 1)  # someone outside the sharers / the excluded
@@ -226,6 +305,9 @@ def sample_example(
     picked = rng.sample(names, n_people)
     role_names = dict(zip(roles, picked))
     table = picked if has_names else [f"Người {i + 1}" for i in range(rng.randint(2, 6))]
+    if has_n and has_names and not has_nguoi:
+        # people counted by {N} but never named: unnamed placeholders, as in a pure head count
+        table = picked[:len(roles)] + [f"Người {i + 1}" for i in range(len(roles), n_people)]
 
     drinks = [i for i, n in enumerate(items) if is_drink(n)]
     free_items = list(range(len(items)))

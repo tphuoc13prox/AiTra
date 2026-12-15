@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from aitra.app.interfaces import Engines, ParseError, ReadError, engines_from_env
 from aitra.app.main import create_app
+from aitra.app.names import check_names
 from aitra.app.stubs import DEMO_RECEIPTS, parse_split, read_receipt
 from aitra.schema import Assignment, LineItem, Receipt, SplitInstruction
 
@@ -18,7 +19,9 @@ def client():
 
 def test_index_and_health(client):
     r = client.get("/")
-    assert r.status_code == 200 and "AiTra" in r.text
+    assert r.status_code == 200 and "AiTra" in r.text and 'src="/app.js"' in r.text
+    js = client.get("/app.js")
+    assert js.status_code == 200 and "javascript" in js.headers["content-type"]
     h = client.get("/api/health").json()
     assert (h["ok"], h["reader"], h["parser"]) == (True, "stub", "rules")
     assert [e["name"] for e in h["parsers"]] == ["rules"] and h["models"]["loaded"] == []
@@ -64,7 +67,92 @@ def test_split_uses_largest_remainder_only(client):
         res = client.post("/api/split", json=b).json()["result"]
         assert res["rounding_diff"] == 0
         assert {s["person"]: s["amount"] for s in res["shares"]} == {"Phước": 33_000, "Khôi": 34_000, "Nam": 33_000}
-    assert 'id="rounding"' not in client.get("/").text
+    assert 'id="rounding"' not in client.get("/").text and "rounding:" not in client.get("/app.js").text
+
+
+def test_split_refuses_a_bill_that_does_not_add_up_unless_accepted(client):
+    body = {"receipt": DEMO_RECEIPTS["lau-doc-sai"][1].model_dump(), "sentence": "Phước, Khôi chia đều"}
+    r = client.post("/api/split", json=body)
+    assert r.status_code == 409 and r.json()["check"]["suspects"][0]["suggested"] == 150_000
+    r = client.post("/api/split", json=body | {"accept_mismatch": True})
+    assert r.status_code == 200 and not r.json()["check"]["ok"]
+
+
+def test_split_with_a_corrected_instruction(client):
+    receipt = DEMO_RECEIPTS["lau"][1].model_dump()
+    s = client.post("/api/split", json={"receipt": receipt, "sentence": "Phước lẩu thái, Khôi bia tiger, còn lại chia đều Phước, Khôi, Nam"}).json()
+    assert s["by_rules"] and s["engine"] == "rules"
+    fixed = s["instruction"] | {"default_people": None}  # the rules gave the rest to Phước alone
+    r = client.post("/api/split", json={"receipt": receipt, "instruction": fixed}).json()
+    assert r["engine"] == "user" and not r["by_rules"] and r["attempts"] == []
+    assert {x["person"]: x["amount"] for x in r["result"]["shares"]} == {"Phước": 385_000, "Khôi": 171_000, "Nam": 11_000}
+    assert client.post("/api/split", json={"receipt": receipt}).status_code == 422
+    assert client.post("/api/split", json={"receipt": receipt, "sentence": "A", "instruction": fixed}).status_code == 422
+    bad = fixed | {"assignments": [{"item": 9, "people": ["Nam"]}]}
+    assert client.post("/api/split", json={"receipt": receipt, "instruction": bad}).status_code == 422
+
+
+@pytest.mark.parametrize("sentence, people, missing, invented", [
+    ("Phước lẩu thái, Khôi bia, còn lại chia đều", ["Phước", "Khôi"], [], []),
+    ("Phước, Khôi chia đều, Hoàng Linh trả Bia Tiger", ["Phước", "Khôi"], ["Hoàng Linh"], []),
+    ("Hôm nay Phước bao, Mình với Khôi ăn lẩu", ["Phước", "Khôi", "Tôi"], [], []),  # keywords, self
+    ("Minh và Bảo chia đều", ["Minh"], ["Bảo"], []),  # names that are keywords without diacritics
+    ("phước, khôi chia đều", ["Phước", "Khôi"], [], []),
+    ("Phước, Khôi chia đều", ["Phước", "Khôi", "Nam"], [], ["Nam"]),
+    ("4 người chia đều", ["Người 1", "Người 2"], [], []),
+])
+def test_check_names(sentence, people, missing, invented):
+    r = check_names(sentence, SplitInstruction(people=people), ["Lẩu Thái hải sản", "Bia Tiger"])
+    assert (r.missing, r.invented) == (missing, invented)
+
+
+@pytest.mark.parametrize("sentence, shared, rest", [
+    # everyone has a line, so only this check sees that the rest went to Phước alone
+    ("Phước lẩu thái, Khôi bia tiger, Nam nước ngọt, còn lại chia đều Phước, Khôi, Nam", ["Phước", "Khôi", "Nam"], True),
+    ("còn lại chia đều cho Phước, Khôi và Nam nha, Linh uống bia tiger", ["Phước", "Khôi", "Nam"], True),
+    ("Lẩu thái chia đều Phước, Khôi, Nam, còn Linh uống bia tiger", ["Phước", "Khôi", "Nam"], False),  # Linh pays too
+    ("chia đều Phước, Khôi, Nam", [], False),
+    ("Phước, Khôi, Nam chia đều, Nam bao", [], False),
+    ("Phước lẩu thái, Khôi bia tiger, còn lại chia đều", [], False),
+    ("chia đều Phước, Khôi, Nam bao", [], False),
+])
+def test_names_listed_after_share(client, sentence, shared, rest):
+    receipt = DEMO_RECEIPTS["lau"][1].model_dump()
+    names = client.post("/api/split", json={"receipt": receipt, "sentence": sentence}).json()["names"]
+    assert (names["shared"], names["shared_rest"]) == (shared, rest)
+
+
+@pytest.mark.parametrize("sentence, said", [
+    ("Phước lẩu thái, Khôi bia tiger, Nam ăn chung lẩu", False),
+    ("Phước lẩu thái, còn lại chia đều", True),
+    ("Phuoc lau thai, con lai chia deu", True),
+    ("Phước lẩu thái, còn Khôi bia tiger", False),
+])
+def test_rest_said(sentence, said):
+    assert check_names(sentence, SplitInstruction(people=["Phước", "Khôi"]), ["Lẩu thái"]).rest_said is said
+
+
+def test_ledger_endpoint(client):
+    def saved(name, sentence, payments):
+        receipt = DEMO_RECEIPTS[name][1].model_dump()
+        s = client.post("/api/split", json={"receipt": receipt, "sentence": sentence}).json()
+        return {"label": name, "receipt": receipt, "instruction": s["instruction"], "payments": payments}
+
+    lau = saved("lau", "Phước, Khôi, Nam chia đều", [{"person": "Phước", "amount": 567_000}])
+    r = client.post("/api/ledger", json={"bills": [lau]}).json()
+    assert r["ok"] and r["bills"][0]["shares"] == {"Phước": 189_000, "Khôi": 189_000, "Nam": 189_000}
+    assert r["settle_up"] == [{"sender": "Khôi", "receiver": "Phước", "amount": 189_000},
+                              {"sender": "Nam", "receiver": "Phước", "amount": 189_000}]
+
+    pho = saved("pho", "Phuoc, Khôi chia đều", [])
+    r = client.post("/api/ledger", json={"bills": [lau, pho], "merges": {"Phuoc": "Phước"}}).json()
+    assert not r["ok"] and r["bills"][1]["gap"] == pho["receipt"]["total"]
+    assert r["people"] == ["Phước", "Khôi", "Nam"] and r["settle_up"] is None
+
+    pho["instruction"]["assignments"] = [{"item": 99, "people": ["Khôi"]}]
+    assert client.post("/api/ledger", json={"bills": [pho]}).status_code == 422
+    assert client.post("/api/ledger", json={"merges": {"A": "B", "B": "A"}}).status_code == 422
+    assert client.post("/api/ledger", json={}).json()["settle_up"] == []
 
 
 def test_read_rejects_empty_upload(client):

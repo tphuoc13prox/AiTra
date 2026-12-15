@@ -12,7 +12,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from aitra.eval.labels import IMAGE_EXTS, SOURCES, LabelRecord
+from aitra.eval.labels import AI_CHECKED, AI_DRAFT, IMAGE_EXTS, SENTENCE_BY, SOURCES, LabelRecord, sentence_origin, sentence_writer
 
 MANIFEST_FORMAT = "aitra-test-manifest/1"
 
@@ -34,16 +34,18 @@ def _list_digest(files: list[dict]) -> str:
 
 def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images", "labels"),
                    exclude: set[str] | None = None, known_sha256: set[str] | None = None,
-                   seen_by_claude: set[str] | None = None) -> dict:
+                   seen_in_development: set[str] | None = None,
+                   sentence_origins: dict[str, str] | None = None) -> dict:
     """Hash every file under ``root/<subdir>``, skipping relative paths in ``exclude``.
 
-    Each image entry carries the ``source`` (own/web) from its label (ADR-0003 1a). ``known_sha256``
+    Each image entry carries the ``source`` (own/friend/web) from its label (ADR-0003 1a). ``known_sha256``
     holds image hashes of earlier batches, so a re-downloaded duplicate is counted.
-    ``seen_by_claude`` holds stems a Claude session has seen; any of them still scored is listed
-    in ``scored_seen_by_claude`` (they are not eligible, ADR-0003 1a).
+    ``seen_in_development`` holds stems a development session has seen; any of them still scored is listed
+    in ``scored_seen_in_development`` (they are not eligible, ADR-0003 1a).
+    ``sentence_origins`` (stem -> author/ai) is the fallback for labels without ``sentence_by``.
     Labels are validated against ``aitra-label/1``; nothing of their content is copied.
     """
-    seen_by_claude = seen_by_claude or set()
+    seen_in_development = seen_in_development or set()
     root = Path(root)
     exclude = exclude or set()
     known_sha256 = known_sha256 or set()
@@ -63,6 +65,8 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
                    if e["path"].startswith("labels/") and e["path"].endswith(".json")}
     excluded, ids, unreadable, invalid, no_receipt, no_split = [], [], [], [], [], []
     sources: dict[str, str | None] = {}
+    checked_by: dict[str, str | None] = {}
+    sentence_by: dict[str, str | None] = {}  # bills with a sentence and split only
     for stem in sorted(image_stems & set(label_paths)):
         try:
             rec = json.loads(label_paths[stem].read_text(encoding="utf-8"))
@@ -83,6 +87,9 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
             no_receipt.append(stem)
         if lab.split is None or not lab.sentence:
             no_split.append(stem)
+        else:
+            sentence_by[stem] = sentence_origin(stem, lab, sentence_origins or {})
+        checked_by[stem] = lab.checked_by
     for e in files:
         if e["path"].startswith("images/") and sources.get(Path(e["path"]).stem):
             e["source"] = sources[Path(e["path"]).stem]
@@ -98,11 +105,12 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
                 first[e["sha256"]] = stem
     duplicates = len(duplicate_stems)
 
-    sentence_rows = 0  # Gate 3 TSV: data rows (header and blank lines not counted); content not read
+    row_ids: list[str] = []  # Gate 3 TSV: ids of the data rows (header and blank lines skipped); nothing else is read
     for e in files:
         if e["path"].startswith("sentences/") and e["path"].lower().endswith(".tsv"):
             lines = (root / e["path"]).read_text(encoding="utf-8-sig").splitlines()
-            sentence_rows += max(0, sum(1 for line in lines if line.strip()) - 1)
+            row_ids += [line.split("\t", 1)[0].strip() for line in lines if line.strip()][1:]
+    row_writers = {i: sentence_writer(i) for i in row_ids}
 
     return {
         "manifest_format": MANIFEST_FORMAT,
@@ -122,15 +130,24 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
             "invalid_labels": len(invalid),
             "scored_without_receipt": len(no_receipt),
             "scored_without_split": len(no_split),
-            "scored_seen_by_claude": sum(i in seen_by_claude for i in ids),
-            "sentence_rows": sentence_rows,
-            "scored_own": sum(sources[i] == "own" for i in ids),
-            "scored_web": sum(sources[i] == "web" for i in ids),
+            "scored_author_checked": sum(v == "author" for v in checked_by.values()),
+            "scored_ai_checked": sum(v == AI_CHECKED for v in checked_by.values()),
+            "scored_ai_draft": sum(v == AI_DRAFT for v in checked_by.values()),
+            "scored_labeler_missing": sum(v is None for v in checked_by.values()),
+            **{f"scored_sentence_{who}": sum(v == who for v in sentence_by.values()) for who in SENTENCE_BY},
+            "scored_sentence_by_missing": sum(v is None for v in sentence_by.values()),
+            "scored_seen_in_development": sum(i in seen_in_development for i in ids),
+            "sentence_rows": len(row_ids),
+            **{f"sentence_rows_{who}": sum(row_writers[i] == who for i in row_ids) for who in SENTENCE_BY},
+            "sentence_rows_unknown": sum(row_writers[i] is None for i in row_ids),
+            **{f"scored_{src}": sum(sources[i] == src for i in ids) for src in SOURCES},
             "scored_source_missing": sum(sources[i] is None for i in ids),
             "duplicate_images": duplicates,
         },
         "ids": ids,
         "sources": {i: sources[i] for i in ids},  # source per scored id: no URLs, no names
+        "checked_by": checked_by,  # author / ai-checked per scored id (ADR-0003, 2026-12-13e)
+        "sentence_by": sentence_by,  # author/ai per scored id with a sentence and split
         "excluded": excluded,
         "unreadable_labels": unreadable,
         "invalid_labels": invalid,
@@ -141,7 +158,10 @@ def build_manifest(root: Path, batch: str, subdirs: tuple[str, ...] = ("images",
             "scored_source_missing": [i for i in ids if sources[i] is None],
             "scored_without_receipt": no_receipt,
             "scored_without_split": no_split,
-            "scored_seen_by_claude": [i for i in ids if i in seen_by_claude],
+            "scored_ai_draft": [i for i, v in checked_by.items() if v == AI_DRAFT],
+            "scored_labeler_missing": [i for i, v in checked_by.items() if v is None],
+            "scored_sentence_by_missing": [i for i, v in sentence_by.items() if v is None],
+            "scored_seen_in_development": [i for i in ids if i in seen_in_development],
         },
         "list_sha256": _list_digest(files),
         "files": files,

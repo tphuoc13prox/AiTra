@@ -6,7 +6,7 @@
 The same command resumes after any stop (Ctrl+C, crash, end of a session): it continues from the
 newest checkpoint whose config hash matches and refuses any other. Checkpoints go to
 D:/AiTraData/checkpoints/reader/<run-name>/step-N/ every ``checkpoint_every`` optimiser steps and at
-each epoch end. The per-step log is appended to results/reader-ft/train-log.jsonl (scratch for smoke runs).
+each epoch end; checkpoints at the ``select_at`` steps are kept. The per-step log is appended to results/reader-ft/train-log.jsonl (scratch for smoke runs).
 """
 
 from __future__ import annotations
@@ -38,6 +38,11 @@ def epoch_order(n: int, seed: int, epoch: int) -> list[int]:
 
 def total_optimizer_steps(n_train: int, cfg: dict[str, Any]) -> int:
     return cfg["epochs"] * math.ceil(n_train / cfg["grad_accum"])
+
+
+def select_steps(n_total: int, fractions: list[float]) -> set[int]:
+    """Optimiser steps whose checkpoints are kept for selection (e.g. half-way and the end)."""
+    return {max(1, math.ceil(f * n_total)) for f in fractions}
 
 
 def run_config(cfg: dict[str, Any], n_train: int, n_dropped: int) -> dict[str, Any]:
@@ -85,7 +90,7 @@ def save_checkpoint(run_dir: Path, peft_model, opt, sched, state: dict[str, Any]
         shutil.rmtree(path)
     tmp.rename(path)  # a checkpoint exists only once it is complete
     periodic = sorted(p for p in run_dir.glob("step-*") if not json.loads(
-        (p / "state.json").read_text(encoding="utf-8")).get("epoch_end"))
+        (p / "state.json").read_text(encoding="utf-8")).get("keep"))
     for old in periodic[:-keep_last]:
         shutil.rmtree(old)
     return path
@@ -146,8 +151,9 @@ def main() -> None:
 
     import bitsandbytes as bnb
     from aitra.provenance import provenance
-    from aitra.reader.data import TooLong, load_split, maybe_frame, open_image, target_ids, training_example
-    from aitra.reader.model import load_base, load_processor, prepare_for_training, target_loss
+    from aitra.reader.data import TooLong, maybe_frame, open_image, target_ids, training_example, training_pool
+    from aitra.reader.model import (apply_memory_cap, load_base, load_processor, prepare_for_training,
+                                    runtime_env, target_loss)
     from aitra.reader.prompt import load_instruction
 
     smoke = args.max_steps is not None
@@ -159,7 +165,7 @@ def main() -> None:
     instruction = load_instruction()
     processor = load_processor(cfg["budget"])
     tok = processor.tokenizer
-    samples = load_split("train")
+    samples = training_pool(cfg["data"]["train"])
     tgts, used, dropped = {}, [], []
     for s in samples:
         t = target_ids(tok, s.receipt)
@@ -175,21 +181,23 @@ def main() -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    memory_cap = apply_memory_cap(cfg["memory_cap_gib"])
     model = prepare_for_training(load_base(quantized=True), cfg["lora"])
     params = [p for p in model.parameters() if p.requires_grad]
     o = cfg["optimizer"]
     opt = bnb.optim.PagedAdamW8bit(params, lr=o["lr"], weight_decay=o["weight_decay"])
     n_total = total_optimizer_steps(len(used), cfg)
     sched = get_cosine_schedule_with_warmup(opt, o["warmup_steps"], n_total)
+    keep_steps = select_steps(n_total, cfg["select_at"])
 
-    state = {"epoch": 0, "pos": 0, "opt_step": 0, "config_hash": chash, "epoch_end": False}
+    state = {"epoch": 0, "pos": 0, "opt_step": 0, "config_hash": chash, "epoch_end": False, "keep": False}
     ckpt = latest_checkpoint(run_dir, chash)
     if ckpt is not None and not args.resume:
         raise SystemExit(f"{run_dir} already has checkpoints; pass --resume to continue, or use a new --run-name")
     if ckpt is not None:
         t0 = time.perf_counter()
         state = load_checkpoint(ckpt, model, opt, sched)
-        state["epoch_end"] = False
+        state["epoch_end"] = state["keep"] = False
         print(f"resumed from {ckpt} (epoch {state['epoch']}, pos {state['pos']}, step {state['opt_step']}) "
               f"in {time.perf_counter() - t0:.1f}s", flush=True)
         if state["pos"] >= len(used):  # saved exactly at an epoch end
@@ -198,6 +206,7 @@ def main() -> None:
     with log_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"event": "start", "time_utc": now(), "resumed_from": str(ckpt) if ckpt else None,
                             "state": state, "n_total_steps": n_total, "provenance": prov0,
+                            "memory_cap": memory_cap, "env": runtime_env(),
                             "dropped_too_long": [s.id for s in dropped]}, ensure_ascii=False, default=str) + "\n")
 
     accum = cfg["grad_accum"]
@@ -211,7 +220,7 @@ def main() -> None:
             losses, framed, n_img, n_tgt = [], 0, [], []
             for idx in batch:
                 s = used[idx]
-                img, fr = maybe_frame(open_image(s.image_path), seed, state["epoch"], s.id)
+                img, fr = maybe_frame(open_image(s.image_path), seed, state["epoch"], s.id, s.noise_level)
                 ex = training_example(processor, img, s.receipt, instruction, cfg["budget"], tgts[s.id])
                 loss = target_loss(model, ex) / len(batch)
                 loss.backward()
@@ -234,12 +243,14 @@ def main() -> None:
                    "max_reserved_gib": torch.cuda.max_memory_reserved() / GIB,
                    "max_allocated_gib": torch.cuda.max_memory_allocated() / GIB}
             epoch_end = state["pos"] >= len(used)
-            if epoch_end or state["opt_step"] % cfg["checkpoint_every"] == 0:
+            keep = epoch_end or state["opt_step"] in keep_steps
+            if keep or state["opt_step"] % cfg["checkpoint_every"] == 0:
                 ts = time.perf_counter()
-                state["epoch_end"] = epoch_end
+                state["epoch_end"], state["keep"] = epoch_end, keep
                 p = save_checkpoint(run_dir, model, opt, sched, dict(state), cfg["keep_last"])
-                state["epoch_end"] = False
-                rec["checkpoint"] = {"path": str(p), "seconds": time.perf_counter() - ts, "epoch_end": epoch_end}
+                state["epoch_end"] = state["keep"] = False
+                rec["checkpoint"] = {"path": str(p), "seconds": time.perf_counter() - ts, "epoch_end": epoch_end,
+                                     "keep": keep}
             with log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
             print(f"step {rec['step']:4d}/{n_total} ep {state['epoch']} loss {rec['loss']:.4f} "

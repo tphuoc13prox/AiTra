@@ -1,4 +1,4 @@
-"""Hand-written labeled sentences (Phuoc's test and dev sets): TSV loader and checker.
+"""Labeled split sentences (the Gate 3 test set and the dev set): TSV loader and checker.
 
 Columns (tab-separated, UTF-8, header row required):
 

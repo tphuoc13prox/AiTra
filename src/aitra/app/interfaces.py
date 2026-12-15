@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Protocol
 
 from aitra.app.models import DEFAULT_GPU_BUDGET_GIB, Engine, ModelManager
+from aitra.hf_cache import find_snapshot
 from aitra.schema import LineItem, Receipt, SplitInstruction
 
 
@@ -50,8 +51,8 @@ READER_ALIASES = {
 }
 PARSER_ALIASES = {
     "stub": "aitra.app.stubs:parse_split",
-    "rules": "aitra.app.engines:rules_parser",  # frozen keyword rules (aitra.parser.rules)
-    "llm": "aitra.parser.infer:parse_split",  # S3's fine-tuned Qwen3-1.7B parser (not on main yet)
+    "rules": "aitra.app.engines:rules_parser",  # keyword rules (aitra.parser.rules_v3)
+    "llm": "aitra.parser.infer:parse_split",  # S3's fine-tuned Qwen3-1.7B parser
 }
 FALLBACK_PARSER = "rules"
 
@@ -67,6 +68,16 @@ class Engines:
            reader_name: str = "reader", parser_name: str = "parser") -> "Engines":
         """One reader and one parser given as plain functions (tests, scripts)."""
         return cls([Engine(reader_name, fn=read_receipt)], [Engine(parser_name, fn=parse_split)])
+
+    def find_bases(self) -> list[tuple[str, Path]]:
+        """(engine, snapshot folder) of every configured model engine's base model. Raises
+        ``BaseModelNotFound`` with all places searched. Loads nothing."""
+        return [(e.name, find_snapshot(**e.base)[1]) for e in (*self.readers, *self.parsers) if e.base]
+
+    def start_loading(self):
+        """Load the first model of each chain in the background (nothing with stubs, rules or OCR)."""
+        firsts = [next((e for e in chain if e.is_model), None) for chain in (self.readers, self.parsers)]
+        return self.models.start_loading([e for e in firsts if e])
 
     @property
     def reader_name(self) -> str:
