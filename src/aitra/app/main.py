@@ -12,6 +12,10 @@ Run with ``python -m aitra.app`` (see ``aitra.app.__main__``). Endpoints:
 - ``GET  /api/demo``              demo bills (no photo needed)
 - ``GET  /api/demo/{name}``       ``{receipt, check, review}`` for a demo bill
 - ``POST /api/check``             ``Receipt`` JSON -> ``CheckResult`` (after the user edits a line)
+- ``GET /api/banks``, ``POST /api/vietqr`` ``{bin, account, amount, note}`` -> ``{payload, svg}``: a VietQR
+  code for one transfer, built here (``aitra.vietqr``, ``aitra.qr``). Nothing is stored.
+- ``POST /api/discount``        ``{receipt, item, amount, detach}`` -> receipt with that much of the bill's
+  discount moved onto one line, or back (``aitra.receipt_edit``).
 - ``POST /api/split``             ``{receipt, sentence}`` -> ``{instruction, result, check, engine, attempts, timings_ms}``;
   409 with the check when the receipt does not add up, unless ``accept_mismatch`` is true.
   ``{receipt, instruction}`` skips the parser: the page sends the assignment the user corrected.
@@ -36,11 +40,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
-from aitra.app import pipeline
+from aitra.app import photo_type, pipeline
 from aitra.app.interfaces import FALLBACK_PARSER, PARSER_ALIASES, Engines, ParseError, ReadError, engines_from_env
 from aitra.app.jobs import Job, Jobs, TooManyJobs
 from aitra.app.names import NameCheck, check_names
@@ -48,13 +52,39 @@ from aitra.app.pipeline import Attempt, Review
 from aitra.app.stubs import DEMO_RECEIPTS
 from aitra.calc import SplitError, split
 from aitra.check import CheckResult, check
+from aitra.qr import svg as qr_svg
+from aitra.vietqr import BANKS, VietQrError
+from aitra.vietqr import payload as vietqr_payload
+from aitra.receipt_edit import DiscountError, attach_discount, detach_discount
 from aitra.ledger import Bill, LedgerError, LedgerResult, Payment, Transfer, compute
 from aitra.schema import Receipt, SplitInstruction, SplitResult
 
 STATIC = Path(__file__).parent / "static"
 NO_CACHE = {"Cache-Control": "no-cache"}  # revalidate, so a phone never runs an old script
+
+
+PAGE_FILES = ("index.html", "theme.js", "app.js")
+SCRIPTS = ("theme.js", "app.js")  # served from the page with ?v=<page_version()>
+
+
+def page_version() -> str:
+    """Hash of the page files. Put in the script's URL and in /api/health, so a page loaded before the
+    app was updated notices it (phone test, 16 Dec: an open tab kept the old script after a restart).
+    theme.js (the theme set before the page is drawn) counts once it exists."""
+    h = hashlib.sha256()
+    for name in PAGE_FILES:
+        if (STATIC / name).is_file():
+            h.update((STATIC / name).read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _page_file(body: bytes, media_type: str, if_none_match: str | None) -> Response:
+    etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
+    headers = {**NO_CACHE, "ETag": etag}
+    if if_none_match and etag in [t.strip() for t in if_none_match.split(",")]:
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type=media_type, headers=headers)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
-IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp"}
 
 
 class ReadResponse(BaseModel):
@@ -96,6 +126,20 @@ class JobView(BaseModel):
     seconds: float = Field(description="Since the work was sent.")
     status: int | None = None
     body: dict | None = None
+
+
+class VietQrRequest(BaseModel):
+    bin: str
+    account: str
+    amount: int | None = None
+    note: str = ""
+
+
+class DiscountRequest(BaseModel):
+    receipt: Receipt
+    item: int
+    amount: int
+    detach: bool = False
 
 
 class LedgerBillIn(BaseModel):
@@ -145,13 +189,25 @@ def create_app(engines: Engines | None = None, jobs: Jobs | None = None) -> Fast
     app = FastAPI(title="AiTra", docs_url="/api/docs", redoc_url=None, lifespan=lifespan)
     app.state.engines = engines
 
-    @app.get("/", include_in_schema=False)
-    def index() -> FileResponse:
-        return FileResponse(STATIC / "index.html", media_type="text/html; charset=utf-8", headers=NO_CACHE)
+    # GET and HEAD, no-cache with an ETag (304 when unchanged). The script's URL carries the version, so a
+    # new page never reuses an old script, whatever a phone's cache does.
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+    def index(request: Request) -> Response:
+        html, v = (STATIC / "index.html").read_text(encoding="utf-8"), page_version()
+        for name in SCRIPTS:  # a tag that is not in the page is left alone
+            html = html.replace(f'<script src="/{name}"></script>', f'<script src="/{name}?v={v}"></script>')
+        return _page_file(html.encode("utf-8"), "text/html; charset=utf-8", request.headers.get("if-none-match"))
 
-    @app.get("/app.js", include_in_schema=False)
-    def script() -> FileResponse:
-        return FileResponse(STATIC / "app.js", media_type="text/javascript; charset=utf-8", headers=NO_CACHE)
+    @app.api_route("/app.js", methods=["GET", "HEAD"], include_in_schema=False)
+    def script(request: Request) -> Response:
+        return _page_file((STATIC / "app.js").read_bytes(), "text/javascript; charset=utf-8", request.headers.get("if-none-match"))
+
+    @app.api_route("/theme.js", methods=["GET", "HEAD"], include_in_schema=False)
+    def theme(request: Request) -> Response:
+        path = STATIC / "theme.js"
+        if not path.is_file():
+            raise HTTPException(404, "Not Found")
+        return _page_file(path.read_bytes(), "text/javascript; charset=utf-8", request.headers.get("if-none-match"))
 
     @app.get("/api/health")
     def health() -> dict:
@@ -162,6 +218,7 @@ def create_app(engines: Engines | None = None, jobs: Jobs | None = None) -> Fast
             "readers": [e.status() for e in engines.readers],
             "parsers": [e.status() for e in engines.parsers],
             "models": engines.models.status(),
+            "page": page_version(),
         }
 
     @app.get("/api/demo")
@@ -188,8 +245,9 @@ def create_app(engines: Engines | None = None, jobs: Jobs | None = None) -> Fast
             raise HTTPException(413, "Ảnh quá lớn (tối đa 15 MB).")
         if not data:
             raise HTTPException(422, "Chưa có ảnh.")
-        suffix = Path(image.filename or "").suffix.lower()
-        return data, suffix if suffix in IMAGE_SUFFIXES else ".jpg"
+        if why := photo_type.refusal(data[:16]):  # by content: names and types from phones are not reliable
+            raise HTTPException(415, why)
+        return data, photo_type.SUFFIX[photo_type.kind(data[:16])]
 
     def read_photo(data: bytes, suffix: str) -> ReadResponse:
         tmp = tempfile.NamedTemporaryFile(prefix="aitra-", suffix=suffix, delete=False)
@@ -234,6 +292,26 @@ def create_app(engines: Engines | None = None, jobs: Jobs | None = None) -> Fast
         if found is None:
             raise HTTPException(404, "Kết quả này không còn trên laptop.")
         return JobView(**found.view())
+
+    @app.get("/api/banks")
+    def banks() -> list[dict[str, str]]:
+        return [{"bin": b, "name": n} for b, n in BANKS]
+
+    @app.post("/api/vietqr")
+    def vietqr(req: VietQrRequest, response: Response) -> dict[str, str]:
+        response.headers["Cache-Control"] = "no-store"  # holds an account number
+        try:
+            p = vietqr_payload(req.bin, req.account, req.amount, req.note)
+        except VietQrError as e:
+            raise HTTPException(422, f"Không tạo được mã VietQR: {e}.") from e
+        return {"payload": p, "svg": qr_svg(p)}
+
+    @app.post("/api/discount")
+    def move_discount(req: DiscountRequest) -> Receipt:
+        try:
+            return (detach_discount if req.detach else attach_discount)(req.receipt, req.item, req.amount)
+        except DiscountError as e:
+            raise HTTPException(422, f"Không gắn được giảm giá: {e}.") from e
 
     @app.post("/api/check")
     def recheck(receipt: Receipt) -> CheckResult:

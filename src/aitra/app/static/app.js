@@ -30,7 +30,7 @@ function h(tag, attrs = {}, ...children) {
 // editing: id of the ledger bill being changed, or null. undo: the last deleted line.
 const state = {
   receipt: null, check: null, file: null, photoUrl: null, parse: null, plan: null, split: null,
-  accepted: false, editing: null, undo: null, job: null,
+  accepted: false, editing: null, undo: null, job: null, recomputed: null, payTo: "",
 };
 let modelsLoading = { read: false, split: false }; // real models load in the background after the app starts
 let loadSeq = 0; // a slow photo must not replace a bill opened after it
@@ -104,7 +104,13 @@ async function followJob(job, current, onWait) {
 const waitText = (kind, doing, usual) => (s, connected) =>
   !connected ? `Mất kết nối với laptop, đang thử lại… ${s} giây`
     : modelsLoading[kind] ? `Chờ nạp model… ${s} giây`
-      : `${doing}… ${s} giây` + (s < 60 ? ` (${usual})` : "");
+      : `${doing}… ${s} giây` + (s < 60 ? ` · ${usual}` : "");
+// The first engine of each chain (from /api/health). An answer from a later one, or any failed attempt
+// before it, means the backup way was used: the people at the table are told so, in plain words.
+const firstEngine = { read: null, split: null };
+const fellBack = (kind, r) => (r?.attempts || []).some((a) => !a.ok) || (!!firstEngine[kind] && !!r?.engine && r.engine !== firstEngine[kind]);
+const READ_FALLBACK = "Hóa đơn này khó đọc nên app đọc bằng cách dự phòng. Tên món và số tiền có thể sai, kiểm tra lại từng dòng giúp.";
+const PARSE_FALLBACK = "Câu này app hiểu bằng cách dự phòng, xem lại từng món giúp.";
 const GONE = "Laptop không còn giữ kết quả này: app đã khởi động lại, hoặc đã quá lâu. ";
 
 // The bill being worked on, kept on this device: a locked phone may reload the page.
@@ -113,8 +119,8 @@ const DRAFT_HOURS = 12;
 function saveBill() {
   try {
     if (!state.receipt && !state.job) { localStorage.removeItem(DRAFT); return; }
-    const { receipt, check, plan, parse, accepted, editing, job } = state;
-    localStorage.setItem(DRAFT, JSON.stringify({ at: Date.now(), receipt, check, plan, parse, accepted, editing, job,
+    const { receipt, check, plan, parse, accepted, editing, job, readFallback } = state;
+    localStorage.setItem(DRAFT, JSON.stringify({ at: Date.now(), receipt, check, plan, parse, accepted, editing, job, readFallback,
       sentence: $("sentence").value, readInfo: $("read-info").textContent }));
   } catch { /* private mode: only a reload loses the bill */ }
 }
@@ -127,7 +133,7 @@ function restoreBill() {
     $("sentence").value = d.sentence || "";
     if (d.receipt) {
       state.editing = ledger.bills.some((b) => b.id === d.editing) ? d.editing : null;
-      loadReceipt(d.receipt, d.check, d.readInfo, null);
+      loadReceipt(d.receipt, d.check, d.readInfo, null, d.readFallback === true);
       if (d.plan) openPlan(d.plan, d.parse);
       recheck();
       state.accepted = !!d.accepted;
@@ -146,6 +152,7 @@ function restoreBill() {
 function busy(btn, on, label) {
   if (on) { btn.dataset.label = btn.textContent; btn.disabled = true; btn.replaceChildren(h("span", { class: "spinner" }), " " + label); }
   else { btn.disabled = false; btn.textContent = btn.dataset.label; }
+  if (on) btn.setAttribute("aria-busy", "true"); else btn.removeAttribute("aria-busy"); // drawn as running, not as locked
 }
 
 function showError(where, msg) {
@@ -175,12 +182,45 @@ function setPhoto(file) {
   state.photoUrl = file ? URL.createObjectURL(file) : null;
   $("read-btn").disabled = !file;
   if (file) $("preview").src = state.photoUrl;
-  else { $("preview").removeAttribute("src"); $("file").value = ""; }
+  else { $("preview").removeAttribute("src"); $("file").value = ""; $("camera").value = ""; }
   show($("preview"), !!file);
   show($("upload-hint"), !file);
 }
 
-$("file").addEventListener("change", (e) => { if (e.target.files[0]) setPhoto(e.target.files[0]); });
+// What the file is, from its first bytes (same rules as aitra.app.photo_type on the laptop): the name
+// and the type a phone gives are not reliable, and the "accept" list of an input is only a hint.
+const HEIF_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1"]);
+const AVIF_BRANDS = new Set(["avif", "avis"]);
+const PHOTO_TYPES = new Set(["jpeg", "png", "webp"]);
+async function photoKind(file) {
+  const b = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  const s = (i, n) => String.fromCharCode(...b.slice(i, i + n));
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "jpeg";
+  if (s(0, 8) === "\x89PNG\r\n\x1a\n") return "png";
+  if (s(0, 4) === "RIFF" && s(8, 4) === "WEBP") return "webp";
+  if (s(4, 4) === "ftyp") {
+    const brand = s(8, 4).toLowerCase();
+    return HEIF_BRANDS.has(brand) ? "heic" : AVIF_BRANDS.has(brand) ? "avif" : "other";
+  }
+  return "other";
+}
+const HEIC_MESSAGE = "Ảnh này là HEIC/HEIF, app chưa đọc được. Bấm “Chụp ảnh” để chụp thẳng, hoặc chọn một ảnh JPG/PNG.";
+const OTHER_MESSAGE = "File này không phải ảnh JPG, PNG hoặc WebP, app chưa đọc được. Bấm “Chụp ảnh” để chụp thẳng.";
+
+// Both inputs, camera and gallery, end here.
+async function pickPhoto(e) {
+  const file = e.target.files[0];
+  e.target.value = ""; // the same photo can be picked again
+  if (!file) return;
+  let kind;
+  try { kind = await photoKind(file); } catch { kind = "other"; }
+  const msg = PHOTO_TYPES.has(kind) ? "" : kind === "heic" ? HEIC_MESSAGE : OTHER_MESSAGE;
+  $("photo-msg").textContent = msg;
+  show($("photo-msg"), !!msg);
+  if (!msg) setPhoto(file);
+}
+$("file").addEventListener("change", pickPhoto);
+$("camera").addEventListener("change", pickPhoto);
 
 // Shows that the models are loading, or which one could not be loaded; asks again until that is settled.
 function watchModels(hlth) {
@@ -195,12 +235,13 @@ function watchModels(hlth) {
   if (has(hlth.readers, "failed")) {
     const next = hlth.readers.filter((e) => e.state !== "failed").map((e) => e.name);
     lines.push(h("div", { class: "banner err" }, "Không nạp được model đọc hóa đơn. "
-      + (next.length ? `Ảnh sẽ được đọc bằng cách dự phòng (${next.join(", ")}), dễ sai hơn.` : "Hãy nhập tay, hoặc xem lỗi trong cửa sổ PowerShell trên laptop.")));
+      + (next.length ? "Ảnh sẽ được đọc bằng cách dự phòng, dễ sai hơn." : "Hãy nhập tay, hoặc xem lỗi trong cửa sổ PowerShell trên laptop.")));
   }
   if (has(hlth.parsers, "failed")) {
-    lines.push(h("div", { class: "banner err" }, "Không nạp được model hiểu câu. Câu sẽ được đọc bằng luật: kiểm tra lại người và món."));
+    lines.push(h("div", { class: "banner err" }, "Không nạp được model hiểu câu. App sẽ hiểu câu theo cách đơn giản hơn, nhớ xem lại từng món."));
   }
-  $("model-status").replaceChildren(...lines);
+  // asked again every 2 seconds: drawn again only when the words change, so it is not read aloud each time
+  if (lines.map((l) => l.textContent).join("|") !== [...$("model-status").children].map((l) => l.textContent).join("|")) $("model-status").replaceChildren(...lines);
   show($("model-status"), lines.length > 0);
   if (loading.length) setTimeout(() => api("/api/health").then(watchModels, () => watchModels(hlth)), 2000);
 }
@@ -219,6 +260,8 @@ async function waitForRead(job) {
   if (!job) closeBill(); // the previous bill must not stay on screen if this read fails
   const photoUrl = job ? null : state.photoUrl;
   busy(btn, true, "Đang đọc…");
+  readWaits(true);
+  sentenceWaits(true); // the sentence can be written while the bill is read
   try {
     if (!job) {
       const fd = new FormData();
@@ -228,14 +271,18 @@ async function waitForRead(job) {
     }
     state.job = { kind: "read", id: job.id };
     saveBill();
-    const r = await followJob(job, current, (s, ok) => { btn.textContent = waitText("read", "Đang đọc", "thường dưới 1 phút")(s, ok); });
+    const r = await followJob(job, current, (s, ok) => { $("read-time").textContent = waitText("read", "Đang đọc hóa đơn", "thường dưới 1 phút")(s, ok); });
     if (!r) return;
     state.job = null;
-    loadReceipt(r.receipt, r.check, engineLine("Đọc bởi", r), photoUrl);
+    const backup = fellBack("read", r);
+    $("read-status").textContent = "Đã đọc xong hóa đơn." + (backup ? " " + READ_FALLBACK : "");
+    techLine("read", engineLine("Đọc bởi", r));
+    loadReceipt(r.receipt, r.check, "Đọc từ ảnh", photoUrl, backup);
   } catch (e) {
     if (!current()) return;
     state.job = null;
     saveBill();
+    show($("step-sentence"), false); // what was written stays in the box for the next try
     if (e.gone) readFailed(GONE + (state.file ? "" : "Hãy chụp hoặc chọn lại ảnh."), state.file
       ? ["Gửi lại ảnh", () => waitForRead(null)] : ["Chọn lại ảnh", () => goTo($("step-photo"))]);
     else readFailed(e.message);
@@ -243,7 +290,26 @@ async function waitForRead(job) {
     delete btn.dataset.busy;
     busy(btn, false);
     btn.disabled = !state.file;
+    if (current()) { sentenceWaits(false); readWaits(false); }
   }
+}
+
+// While the bill is read: the photo stays, the seconds count under the button (not read aloud each second),
+// and one status line says when it starts; the end is said by whoever shows the result.
+function readWaits(on) {
+  show($("read-wait"), on);
+  if (on) { $("read-time").textContent = "Đang gửi ảnh…"; $("read-status").textContent = "Đang đọc hóa đơn, thường dưới 1 phút."; }
+}
+
+// While the bill is read: the sentence step is open, its button waits for the bill.
+const SENTENCE_WAIT = "Viết câu trong lúc chờ, đọc xong là chia được ngay.";
+function sentenceWaits(on) {
+  const btn = $("split-btn"), note = $("sentence-wait");
+  if (on) show($("step-sentence"), true);
+  btn.disabled = on;
+  btn.textContent = on ? "Chờ đọc xong hóa đơn…" : "Chia tiền";
+  if (on) note.textContent = SENTENCE_WAIT;
+  else if (note.textContent === SENTENCE_WAIT) note.textContent = "";
 }
 
 function readFailed(msg, retry) {
@@ -265,6 +331,13 @@ function readFailed(msg, retry) {
   goTo($("step-receipt"));
 }
 
+$("demo-open").addEventListener("click", (e) => {
+  const open = $("demo-box").classList.contains("hidden");
+  show($("demo-box"), open);
+  e.currentTarget.setAttribute("aria-expanded", String(open));
+  if (open) $("demo").focus();
+});
+
 $("demo-btn").addEventListener("click", async () => {
   const seq = ++loadSeq;
   const r = await api(`/api/demo/${encodeURIComponent($("demo").value)}`);
@@ -277,6 +350,13 @@ $("demo-btn").addEventListener("click", async () => {
 const tag = (n) => (n === "stub" ? "mẫu (stub)" : n.includes(":") ? n.split(":")[0].split(".").pop() : n);
 
 // "Đọc bởi ocr (dự phòng: vlm lỗi) · 1234 ms": which engine answered, and any that failed first.
+// Engine and timing lines go to "Chi tiết kỹ thuật" at the end of the page, not to the people at the table.
+const techLines = {};
+function techLine(kind, text) {
+  techLines[kind] = text;
+  $("tech-lines").replaceChildren(...Object.values(techLines).map((t) => h("div", {}, t)));
+}
+
 function engineLine(label, r) {
   const failed = (r.attempts || []).filter((a) => !a.ok).map((a) => a.engine);
   const ms = Object.entries(r.timings_ms || {}).filter(([k, v]) => k !== "load" && v > 0)
@@ -287,26 +367,60 @@ function engineLine(label, r) {
 
 function closeBill() {
   recheckSeq++;
-  Object.assign(state, { receipt: null, check: null, editing: null, undo: null, job: null });
+  Object.assign(state, { receipt: null, check: null, editing: null, undo: null, job: null, recomputed: null, readFallback: false });
+  show($("read-fallback"), false);
   dropPlan();
   for (const id of ["step-receipt", "step-sentence"]) show($(id), false);
+  $("sentence-wait").textContent = "";
 }
 
-function loadReceipt(receipt, check, readInfo, photoUrl) {
-  Object.assign(state, { receipt, check, undo: null });
+// fallback: the photo was read the backup way (kept in the draft, and said on screen)
+function loadReceipt(receipt, check, readInfo, photoUrl, fallback = false) {
+  Object.assign(state, { receipt, check, undo: null, recomputed: null, readFallback: fallback });
+  $("read-fallback").textContent = fallback ? READ_FALLBACK : "";
+  show($("read-fallback"), fallback);
   dropPlan();
   $("read-info").textContent = readInfo || "";
-  show($("photo"), !!photoUrl);
-  $("photo").open = false;
-  if (photoUrl) $("photo-img").src = photoUrl;
+  setPhotoOpen(false);
+  show($("photo"), false); // shown once the browser can draw it: no empty box for a photo it cannot open
+  const img = $("photo-img");
+  if (photoUrl && img.src === photoUrl && img.complete && img.naturalWidth) show($("photo"), true); // same photo: no new load event
+  else if (photoUrl) img.src = photoUrl;
   for (const id of ["receipt-table", "step-receipt", "step-sentence"]) show($(id), true);
   renderChips();
   renderReceipt();
   saveBill();
-  goTo($("step-receipt"));
+  if (document.activeElement === $("sentence")) $("sentence-wait").textContent = "Đã đọc xong hóa đơn, xem ở trên.";
+  else goTo($("step-receipt"));
 }
 
 $("photo-img").addEventListener("click", (e) => e.target.classList.toggle("zoom"));
+$("photo-img").addEventListener("load", () => show($("photo"), !$("step-receipt").classList.contains("hidden")));
+$("photo-img").addEventListener("error", () => { setPhotoOpen(false); show($("photo"), false); });
+$("photo-toggle").addEventListener("click", () => setPhotoOpen($("photo-box").classList.contains("hidden")));
+
+function setPhotoOpen(on) {
+  $("photo").classList.toggle("open", on);
+  show($("photo-box"), on);
+  $("photo-toggle").setAttribute("aria-expanded", String(on));
+  $("photo-toggle").textContent = on ? "▾ Ẩn ảnh (chạm vào ảnh để phóng to)" : "▸ Xem ảnh để so";
+  visibleHeight();
+}
+
+// Room under the last rows, and above a field brought into view, for the pinned photo.
+function photoHeight() {
+  const open = $("photo").classList.contains("open") && !$("photo").classList.contains("hidden");
+  $("step-receipt").style.setProperty("--photo-h", open ? `${$("photo").offsetHeight}px` : "0px");
+}
+function visibleHeight() {
+  document.documentElement.style.setProperty("--vvh", `${window.visualViewport?.height ?? window.innerHeight}px`);
+  photoHeight();
+}
+window.visualViewport?.addEventListener("resize", visibleHeight);
+window.addEventListener("resize", visibleHeight);
+document.addEventListener("focusin", () => setTimeout(visibleHeight, 350)); // after the keyboard has come up
+visibleHeight();
+if (window.ResizeObserver) new ResizeObserver(photoHeight).observe($("photo"));
 
 // A new sentence or another bill: the assignment no longer belongs to it.
 function dropPlan() {
@@ -314,6 +428,7 @@ function dropPlan() {
   if (state.job?.kind === "split") state.job = null;
   Object.assign(state, { parse: null, plan: null, accepted: false });
   show($("sentence-msg"), false);
+  show($("parse-fallback"), false);
   show($("step-plan"), false);
   dropSplit();
 }
@@ -334,10 +449,10 @@ const FIELD_LABELS = {
 
 function suspectText(s) {
   const r = state.receipt;
-  if (s.field === "item") return `Dòng “${r.items[s.index].name}” có thể bị đọc sai: ${vnd(s.current)} → ${vnd(s.suggested)}?`;
+  if (s.field === "item") return `${r.items[s.index].name} là ${vnd(s.suggested)} chứ không phải ${vnd(s.current)}?`;
   if (s.field === "missing_item") return `Có thể thiếu một dòng trị giá ${vnd(s.suggested)}.`;
   if (s.field === "vat_included") return s.suggested ? "Có thể VAT đã gồm trong giá món?" : "Có thể VAT chưa gồm trong giá món (phải cộng thêm)?";
-  return `${FIELD_LABELS[s.field]} có thể bị đọc sai: ${vnd(s.current ?? 0)} → ${vnd(s.suggested)}?`;
+  return `${FIELD_LABELS[s.field]} là ${vnd(s.suggested)} chứ không phải ${vnd(s.current ?? 0)}?`;
 }
 
 function applySuspect(s) {
@@ -367,34 +482,48 @@ function renderCheck() {
   show($("suggest"), false);
   if (!c) { $("check-banner").replaceChildren(); $("sums").replaceChildren(); return; }
 
-  for (const i of c.line_warnings) renderLineHint(i, rows[i]);
+  // A line whose amount is lower only by the discount attached to it is not misread.
+  const warnings = c.line_warnings.filter((i) => {
+    const it = r.items[i];
+    return !(it?.attached && it.unit_price != null && Math.round(it.quantity * it.unit_price) === it.amount + it.attached);
+  });
+  for (const i of warnings) renderLineHint(i, rows[i]);
+  renderLineNotes(rows);
 
-  const bad = Math.abs(c.total_diff) > c.tolerance ? "bad" : "";
+  // A backup read may write the sum of its lines as the total when it finds none, so "it adds up"
+  // proves nothing then: no green banner, and the total is marked to be compared with the photo.
+  const backup = !!state.readFallback;
+  const bad = backup || Math.abs(c.total_diff) > c.tolerance ? "bad" : "";
   $("sums").replaceChildren(
     h("span", {}, "Cộng các món"), h("span", {}, vnd(c.items_sum)),
     h("span", {}, "Tính ra phải trả"), h("span", {}, vnd(c.computed_total)),
-    h("span", { class: bad }, "Tổng trên hóa đơn"), h("span", { class: bad }, vnd(r.total)),
+    h("span", { class: bad }, backup ? "Tổng trên hóa đơn: kiểm tra lại với ảnh" : "Tổng trên hóa đơn"), h("span", { class: bad }, vnd(r.total)),
   );
 
-  if (c.ok) {
-    const n = c.line_warnings.length;
-    $("check-banner").replaceChildren(n
-      ? h("div", { class: "banner warn" }, `Tổng tiền khớp, nhưng ${n} dòng có số lượng × đơn giá không ra thành tiền.`)
-      : h("div", { class: "banner ok" }, "✓ Tổng tiền khớp. Phép cộng không kiểm được số lượng, hãy liếc qua với ảnh."));
+  if (c.ok && backup) {
+    $("check-banner").replaceChildren(h("div", { class: "banner warn" }, "Chưa chắc tổng đã đúng: so tổng trên hóa đơn và từng dòng với ảnh."));
     return;
   }
-  const top = c.suspects[0];
-  const advice = top && top.full_fix ? "Hãy sửa dòng bị đọc sai."
-    : "Nhiều chỗ có thể bị đọc sai: hãy so từng dòng với ảnh, hoặc chụp lại ảnh rõ hơn.";
-  $("check-banner").replaceChildren(h("div", { class: "banner warn" }, h("b", {}, `⚠ Hóa đơn chưa khớp: ${mismatchText(c)}. `), advice));
+  if (c.ok) {
+    const n = warnings.length;
+    $("check-banner").replaceChildren(n
+      ? h("div", { class: "banner warn" }, `Tổng đã khớp, nhưng ${n} dòng có số lượng × đơn giá không ra thành tiền.`)
+      : h("div", { class: "banner ok" }, "Tổng đã khớp. Nhìn lại số lượng với ảnh cho chắc."));
+    return;
+  }
+  const suspects = c.suspects.filter((s) => !(s.field === "item" && s.suggested === 0)); // "→ 0 ₫" is no help
+  const top = suspects[0];
+  const advice = top && top.full_fix ? "Có một dòng đọc sai, gợi ý ở dưới."
+    : "Có thể sai nhiều chỗ: so từng dòng với ảnh, hoặc chụp lại cho rõ.";
+  $("check-banner").replaceChildren(h("div", { class: "banner warn" }, h("b", {}, `Hóa đơn chưa khớp: ${mismatchText(c)}. `), advice));
   if (!top) return;
   if (top.field === "item") rows[top.index]?.classList.add("suspect");
   else $("totals").querySelector(`tr[data-field="${top.field === "vat_included" ? "vat" : top.field}"]`)?.classList.add("suspect");
   $("suggest").replaceChildren(
     h("p", {}, suspectText(top)),
     h("div", { class: "row" },
-      h("button", { class: "small", onclick: () => applySuspect(top) }, "Sửa theo gợi ý"),
-      c.suspects.slice(1, 3).map((s) => h("button", { class: "secondary small", onclick: () => applySuspect(s), title: suspectText(s) },
+      h("button", { class: "small", onclick: () => applySuspect(top) }, "Đúng, sửa"),
+      suspects.slice(1, 3).map((s) => h("button", { class: "secondary small", onclick: () => applySuspect(s), title: suspectText(s) },
         s.field === "item" ? `Hay “${r.items[s.index].name}” ${vnd(s.suggested)}?` : `Hay ${FIELD_LABELS[s.field]}?`)),
     ),
   );
@@ -413,6 +542,41 @@ function renderLineHint(i, row) {
     h("button", { class: "link", onclick: fix(() => { it.amount = expected; }) }, "Sửa tiền"),
     Number.isInteger(qty) && qty > 0 ? h("button", { class: "link", onclick: fix(() => { it.quantity = qty; }) }, `Sửa SL thành ${qty}`) : null,
     h("button", { class: "link", onclick: fix(() => { it.unit_price = null; }) }, "Bỏ qua"))));
+}
+
+// Facts about a line the user should see: a discount attached to it, an amount recomputed from the quantity.
+function renderLineNotes(rows) {
+  const r = state.receipt;
+  const note = (row, ...content) => row?.after(h("tr", { class: "hint info" }, h("td", { colspan: "4" }, ...content)));
+  r.items.forEach((it, i) => {
+    if (it.attached) note(rows[i], `Đã trừ ${vnd(it.attached)} giảm giá của riêng món này. `,
+      h("button", { class: "link", onclick: () => moveDiscount(i, it.attached, true) }, "Bỏ gắn"));
+  });
+  const rc = state.recomputed;
+  const i = rc ? r.items.indexOf(rc.item) : -1;
+  if (i >= 0 && rc.item.amount === rc.to) {
+    const it = rc.item;
+    note(rows[i], `Thành tiền tính lại theo số lượng: ${nf.format(it.quantity)} × ${nf.format(rc.unit)}`,
+      it.attached ? ` − ${nf.format(it.attached)}` : "", ` = ${nf.format(it.amount)} (trước là ${nf.format(rc.from)}). `,
+      h("button", { class: "link", onclick: () => { it.amount = rc.from; state.recomputed = null; renderReceipt(); recheck(); } }, `Giữ ${nf.format(rc.from)}`));
+  }
+}
+
+// Move part of the bill's discount onto one line, or back. The laptop does the arithmetic (aitra.receipt_edit).
+async function moveDiscount(i, amount, detach) {
+  const r = state.receipt;
+  const marks = r.items.map((it) => it.attached || 0);
+  let moved;
+  try {
+    moved = await postJSON("/api/discount", { receipt: r, item: i, amount, detach });
+  } catch (e) { showError($("check-banner"), e.message); return; }
+  if (state.receipt !== r) return; // another bill was opened meanwhile
+  marks[i] += detach ? -amount : amount;
+  moved.items.forEach((it, k) => { if (marks[k] > 0) it.attached = marks[k]; });
+  Object.assign(r, moved);
+  state.recomputed = null;
+  renderReceipt();
+  recheck();
 }
 
 function deleteLine(i) {
@@ -453,6 +617,23 @@ function addLine() {
   recheck();
 }
 
+// A new quantity changes the amount when the line had a price per unit: printed and matching, or
+// amount ÷ quantity a whole number of đồng. A line that did not match is left alone: the user is
+// probably fixing a misread quantity.
+function changeQuantity(it, q, row) {
+  const base = it.amount + (it.attached || 0);
+  const unit = it.unit_price != null ? (Math.round(it.quantity * it.unit_price) === base ? it.unit_price : null)
+    : (base > 0 && Number.isInteger(base / it.quantity) ? base / it.quantity : null);
+  it.quantity = q;
+  if (unit == null) return;
+  const to = Math.round(q * unit) - (it.attached || 0);
+  if (to < 0 || to === it.amount) return;
+  state.recomputed = { item: it, from: it.amount, to, unit };
+  it.amount = to;
+  const amt = row?.querySelector("td.amt input");
+  if (amt) amt.value = nf.format(to); // in place: the keyboard may already be on the next field
+}
+
 function renderReceipt() {
   const r = state.receipt;
   const only = r.items.length === 1; // a receipt needs at least one line
@@ -468,27 +649,50 @@ function renderReceipt() {
         onfocus: (e) => e.target.select(),
         onchange: (e) => {
           const q = Number(e.target.value.replace(",", "."));
-          if (q > 0 && Number.isFinite(q)) it.quantity = q;
+          if (q > 0 && Number.isFinite(q) && q !== it.quantity) changeQuantity(it, q, e.target.closest("tr"));
           e.target.value = qtyText(it);
           recheck();
         } })),
-      h("td", { class: "amt" }, moneyInput(it.amount, (v) => { it.amount = v ?? 0; recheck(); }, { "aria-label": "Thành tiền" })),
+      h("td", { class: "amt" }, moneyInput(it.amount, (v) => {
+        it.amount = v ?? 0;
+        if (state.recomputed?.item === it) state.recomputed = null;
+        recheck();
+      }, { "aria-label": "Thành tiền" })),
       h("td", { class: "del" }, h("button", { class: "icon", disabled: only, "aria-label": `Xóa dòng ${it.name}`, onclick: () => deleteLine(i) }, "×")),
     )),
     h("tr", {}, h("td", { colspan: "4" }, h("button", { class: "link", id: "add-line", onclick: addLine }, "+ Thêm dòng"))),
   );
+  // No subtotal read: say so, since an empty box looks like a fault (phone test, 16 Dec).
+  const noSubtotal = h("span", { class: "vatinc" }, "không thấy trên ảnh, nhập nếu có in");
+  show(noSubtotal, r.subtotal == null);
   const row = (field, cls = "") => h("tr", { class: cls, "data-field": field },
     h("td", { class: "label", colspan: "2" }, FIELD_LABELS[field],
       field === "vat" ? h("label", { class: "vatinc" },
         h("input", { type: "checkbox", checked: !!r.vat_included, onchange: (e) => { r.vat_included = e.target.checked; recheck(); } }),
-        "đã gồm trong giá") : null),
+        "đã gồm trong giá") : null,
+      field === "subtotal" ? noSubtotal : null),
     h("td", { class: "amt" }, moneyInput(r[field], (v) => {
       r[field] = field === "subtotal" ? v : (v ?? 0);
+      if (field === "subtotal") show(noSubtotal, v == null);
       recheck();
-    }, { "aria-label": FIELD_LABELS[field] })),
+    }, { "aria-label": FIELD_LABELS[field], placeholder: field === "subtotal" ? "—" : null })),
     h("td", {}),
   );
-  $("totals").replaceChildren(row("subtotal", "sep"), row("discount"), row("service_fee"), row("vat"), row("total", "sep"));
+  const attachRow = () => {
+    let pick = -1, amount = r.discount;
+    const amt = moneyInput(amount, (v) => { amount = v; }, { "aria-label": "Số tiền giảm của riêng món" });
+    return h("tr", { class: "attach" }, h("td", { colspan: "4" }, h("div", { class: "money-row" },
+      h("select", { "aria-label": "Giảm giá này của riêng món nào?", onchange: (e) => {
+        pick = Number(e.target.value);
+        if (pick >= 0) { amount = Math.min(r.discount, r.items[pick].amount); amt.value = nf.format(amount); }
+      } },
+        h("option", { value: "-1" }, "Của riêng món…"),
+        r.items.map((it, i) => h("option", { value: String(i) }, it.name))),
+      amt,
+      h("button", { class: "secondary small", onclick: () => { if (pick >= 0 && amount > 0) moveDiscount(pick, amount, false); } }, "Gắn"))));
+  };
+  $("totals").replaceChildren(...[row("subtotal", "sep"), row("discount"), r.discount > 0 ? attachRow() : null,
+    row("service_fee"), row("vat"), row("total", "sep")].filter(Boolean));
   const u = state.undo;
   show($("undo"), !!u);
   if (u) $("undo").replaceChildren(h("span", {}, `Đã xóa “${u.item.name}” ${vnd(u.item.amount)}`), h("button", { class: "link", onclick: undoDelete }, "Hoàn tác"));
@@ -523,8 +727,11 @@ function renderChips() {
 $("sentence").addEventListener("input", dropPlan);
 $("split-btn").addEventListener("click", () => parseSentence(state.accepted));
 
-function message(box, ...nodes) {
-  box.replaceChildren(h("div", { class: "banner err" }, nodes));
+function message(box, ...nodes) { say(box, "err", ...nodes); }
+
+// a question that needs a choice is a caution (amber), not an error (red)
+function say(box, kind, ...nodes) {
+  box.replaceChildren(h("div", { class: `banner ${kind}` }, nodes));
   show(box, true);
   goTo(box, "center");
 }
@@ -532,12 +739,12 @@ function message(box, ...nodes) {
 function askMismatch(box, c, goOn) {
   state.check = c;
   renderCheck();
-  message(box,
-    h("b", {}, "Hóa đơn chưa khớp nên chưa chia. "),
-    `Đang lệch: ${mismatchText(c)}. Nếu vẫn chia, số tiền mỗi người có thể sai.`,
+  say(box, "warn",
+    h("b", {}, `Hóa đơn còn lệch (${mismatchText(c)}). `),
+    `Sửa trước, hay chia luôn theo tổng ${vnd(state.receipt.total)}?`,
     h("div", { class: "row", style: "margin-top:10px" },
-      h("button", { onclick: () => { show(box, false); goTo($("step-receipt")); } }, "Sửa hóa đơn"),
-      h("button", { class: "secondary", onclick: () => { state.accepted = true; goOn(); } }, `Vẫn chia theo tổng ${vnd(state.receipt.total)}`)));
+      h("button", { onclick: () => { show(box, false); goTo($("step-receipt")); } }, "Sửa trước"),
+      h("button", { class: "secondary", onclick: () => { state.accepted = true; goOn(); } }, "Chia luôn")));
 }
 
 async function parseSentence(accepted) {
@@ -545,7 +752,7 @@ async function parseSentence(accepted) {
   const box = $("sentence-msg");
   dropPlan();
   state.accepted = accepted;
-  if (!sentence) { message(box, "Hãy viết một câu: ai đi ăn, ai ăn món nào, ai bao.", chooseByHand()); return; }
+  if (!sentence) { message(box, "Viết một câu: ai đi ăn, ai ăn món nào, ai bao.", chooseByHand()); return; }
   await waitForSentence(null, accepted);
 }
 
@@ -585,13 +792,20 @@ async function waitForSentence(job, accepted) {
 
 // ---------------------------------------------------------------- step 4: who shares what
 // No amounts here: the user first checks, and corrects, what the parser understood.
-const planUi = { open: null, confirmed: new Set() }; // expanded line; names the user said are one person
+// expanded line; names the user said are one person; the plan before the last change (undo), what it was
+const planUi = { open: null, confirmed: new Set(), before: null, undo: null, said: "" };
 
 function openPlan(instruction, parse) {
   state.plan = structuredClone(instruction);
   state.parse = parse;
+  if (parse) techLine("split", engineLine("Hiểu câu bởi", parse));
+  if (parse && parse.fallback === undefined) parse.fallback = fellBack("split", parse); // kept in the draft with the parse
+  $("parse-fallback").textContent = parse?.fallback ? PARSE_FALLBACK : "";
+  show($("parse-fallback"), !!parse?.fallback);
   planUi.open = null;
   planUi.confirmed.clear();
+  planUi.undo = null;
+  show($("plan-undo"), false);
   show($("sentence-msg"), false);
   renderPlan();
   show($("step-plan"), true);
@@ -640,8 +854,39 @@ function treatText(t) {
 }
 
 function planChanged() {
+  const key = document.activeElement?.dataset?.key;
+  planUi.undo = { plan: planUi.before, open: planUi.open, key };
   dropSplit();
   renderPlan();
+  showUndo(planUi.said || "Đã sửa.");
+  planUi.said = "";
+  refocus(key);
+}
+
+// After a redraw the same control (data-key) gets focus back, or, if it is gone, the line or group it was in.
+function refocus(key) {
+  if (!key) return;
+  const sel = (k) => document.querySelector(`#plan [data-key="${CSS.escape(k)}"]`);
+  const el = sel(key) || sel(key.split("|")[0]) || $("plan-undo").querySelector("button");
+  el?.focus({ preventScroll: true });
+}
+
+function showUndo(text, undo = true) {
+  const bar = $("plan-undo");
+  bar.replaceChildren(h("span", {}, text), undo ? h("button", { class: "link", onclick: undoPlan }, "Hoàn tác") : "");
+  show(bar, true);
+}
+
+function undoPlan() {
+  const u = planUi.undo;
+  if (!u?.plan) return;
+  state.plan = u.plan;
+  planUi.open = u.open;
+  planUi.undo = null;
+  dropSplit();
+  renderPlan();
+  $("plan-undo").replaceChildren(h("span", {}, "Đã hoàn tác."));
+  refocus(u.key);
 }
 
 function addPerson(name) {
@@ -649,6 +894,7 @@ function addPerson(name) {
   if (!n || state.plan.people.includes(n)) return;
   state.plan.people.push(n);
   planUi.confirmed.add(n); // typed by the user: no need to ask if it is one person
+  planUi.said = `Thêm ${n}.`;
   planChanged();
 }
 
@@ -704,6 +950,19 @@ function planQuestions() {
         link("Giữ lại", () => { planUi.confirmed.add(n); renderPlan(); })));
     }
   }
+  // "Tiger chia đều cho A, B": the laptop matched the words to one line of the bill. Ask about that line,
+  // as long as it is still there under the same name.
+  for (const g of state.parse?.names.items ?? []) {
+    const it = state.receipt.items[g.item];
+    const key = `item:${g.item}`;
+    if (!it || it.name !== g.name || !g.people.every((p) => plan.people.includes(p)) || planUi.confirmed.has(key)) continue;
+    const a = assignmentOf(g.item);
+    const now = a ? a.people : restPeople();
+    if (!a?.units && !a?.weights && now.length === g.people.length && g.people.every((p) => now.includes(p))) continue;
+    out.push(ask(`Câu ghi “${g.said}” chia cho ${g.people.join(", ")}, nhưng ${it.name} đang chia cho ${ownersText(g.item)}.`,
+      link(`Chia ${it.name} cho ${g.people.join(", ")}`, () => { setAssignment(g.item, { people: g.people }); planChanged(); }),
+      link("Giữ như hiện tại", () => { planUi.confirmed.add(key); renderPlan(); })));
+  }
   const listed = (state.parse?.names.shared ?? []).filter((p) => plan.people.includes(p));
   const same = (group) => group.length === listed.length && listed.every((p) => group.includes(p));
   const restUsed = state.receipt.items.some((_, i) => { const a = assignmentOf(i); return !a || countsLeft(a) > 1e-9; });
@@ -727,12 +986,25 @@ function planQuestions() {
 
 const toggle = (list, p) => state.plan.people.filter((x) => (x === p ? !list.includes(p) : list.includes(x)));
 
-function whoButtons(selected, onpick) {
-  return h("div", { class: "who" }, state.plan.people.map((p) => h("button", {
-    "aria-pressed": String(selected.includes(p)),
-    onclick: () => { const next = toggle(selected, p); if (next.length) { onpick(next); planChanged(); } },
+function whoButtons(selected, onpick, scope, label, onempty) {
+  return h("div", { class: "who", role: "group", "aria-label": label }, state.plan.people.map((p) => h("button", {
+    "aria-pressed": String(selected.includes(p)), "data-key": `${scope}|${p}`,
+    onclick: () => {
+      const on = !selected.includes(p), next = toggle(selected, p);
+      if (next.length) { onpick(next); planUi.said = `${on ? "Thêm" : "Bỏ"} ${p} ${on ? "vào" : "khỏi"} ${label.replace(/^Ai ăn /, "")}.`; }
+      else if (onempty) { onempty(); planUi.said = `Bỏ ${p}: ${label.replace(/^Ai ăn /, "")} về món chung.`; }
+      else { showUndo("Món chung cần ít nhất một người.", false); return; }
+      planChanged();
+    },
   }, p)));
 }
+
+const chevron = () => {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16"); svg.setAttribute("class", "chev"); svg.setAttribute("aria-hidden", "true");
+  svg.innerHTML = '<path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>';
+  return svg;
+};
 
 function planLine(it, i) {
   const a = assignmentOf(i);
@@ -743,26 +1015,31 @@ function planLine(it, i) {
   const rest = restPeople();
   const note = silent ? h("span", { class: "unsaid" }, "Không nhắc tới, đang "
     + (rest.length === 1 ? `tính cho ${rest[0]}` : `chia đều cho ${rest.length === state.plan.people.length ? "cả nhóm" : rest.join(", ")}`)) : null;
-  if (note) { owners.textContent = "Sửa"; owners.classList.remove("rest"); } // the note already says who
   const el = h("details", { class: "plan-line", open: planUi.open === i, ontoggle: () => {
     if (el.open) planUi.open = i; else if (planUi.open === i) planUi.open = null;
-  } }, h("summary", {}, h("span", {}, it.name + (it.quantity === 1 ? "" : ` × ${nf.format(it.quantity)}`), note), owners));
+  } }, h("summary", { "data-key": `line:${i}` },
+    h("span", { class: "dish" }, it.name + (it.quantity === 1 ? "" : ` × ${nf.format(it.quantity)}`), note || owners),
+    h("span", { class: "end" }, h("span", { class: "num" }, vnd(it.amount)), chevron())));
   if (counts) {
     const now = new Map(a.people.map((p, k) => [p, counts[k]]));
     el.append(h("div", { class: "counts" }, state.plan.people.flatMap((p) => [h("span", {}, p), h("input", {
-      inputmode: "decimal", "aria-label": `Số phần của ${p}`, value: now.has(p) ? String(now.get(p)).replace(".", ",") : "",
+      inputmode: "decimal", "aria-label": `Số phần của ${p}`, "data-key": `count:${i}|${p}`, value: now.has(p) ? String(now.get(p)).replace(".", ",") : "",
       onfocus: (e) => e.target.select(),
       onchange: (e) => { // keep the fields, so the keyboard stays open for the next person
         const n = Number(e.target.value.replace(",", "."));
         now.set(p, n > 0 && Number.isFinite(n) ? n : 0);
         e.target.value = now.get(p) ? String(now.get(p)).replace(".", ",") : "";
+        planUi.undo = { plan: planUi.before, open: planUi.open, key: e.target.dataset.key };
         setCounts(i, state.plan.people.map((x) => [x, now.get(x) ?? 0]));
+        planUi.before = structuredClone(state.plan);
+        showUndo(`Đổi số phần của ${p} ở ${it.name}.`);
         owners.textContent = ownersText(i);
         dropSplit();
         renderPlanQuestions();
       } })])));
   } else {
-    el.append(whoButtons(a ? a.people : restPeople(), (next) => setAssignment(i, { people: next })));
+    el.append(whoButtons(a ? a.people : restPeople(), (next) => setAssignment(i, { people: next }), `line:${i}`,
+      `Ai ăn ${it.name}`, a ? () => setAssignment(i, null) : null));
   }
   const change = (label, fn) => h("button", { class: "link", onclick: () => { fn(); planChanged(); } }, label);
   el.append(h("div", { class: "row" },
@@ -780,19 +1057,22 @@ function renderPlan() {
   const plan = state.plan;
   // A smaller quantity on the receipt can leave more units than the line has.
   plan.assignments.filter((a) => countsLeft(a) < 0).forEach((a) => setAssignment(a.item, { people: a.people, weights: a.units }));
-  const name = h("input", { class: "wide", placeholder: "Thêm người", "aria-label": "Thêm người", maxlength: "60",
+  const name = h("input", { class: "wide", placeholder: "Thêm người", "aria-label": "Thêm người", maxlength: "60", "data-key": "add-person",
     onkeydown: (e) => { if (e.key === "Enter") addPerson(name.value); } });
   const full = plan.treats.find((t) => !t.covers && !t.items);
   $("plan").replaceChildren(...[
-    state.parse?.by_rules ? h("div", { class: "banner warn" }, h("b", {}, "Đọc bằng luật, không phải model: "), "kiểm tra lại người và món.") : null,
+    // one notice, not two: after a backup parse, the line on "Ai ăn gì?" stands for this one
+    state.parse?.by_rules && !state.parse.fallback ? h("div", { class: "banner warn" }, "Câu này app chưa chắc, xem lại từng món giúp.") : null,
     h("div", { id: "plan-questions" }),
-    h("div", { class: "meta" }, "Người ăn (chạm × để bỏ)"),
-    h("div", { class: "who" }, plan.people.map((p) => h("button", { "aria-label": `Bỏ ${p}`, disabled: plan.people.length < 2, onclick: () => replacePerson(p, []) }, p, h("span", { class: "x" }, "×")))),
+    h("div", { class: "meta" }, "Ai đi ăn"),
+    h("div", { class: "tags", role: "group", "aria-label": "Ai đi ăn" }, plan.people.map((p) => h("span", { class: "tag" }, p,
+      h("button", { class: "icon", "aria-label": `Bỏ ${p}`, "data-key": "people", disabled: plan.people.length < 2,
+        onclick: () => { planUi.said = `Bỏ ${p}.`; replacePerson(p, []); } }, "×")))),
     h("div", { class: "money-row" }, name, h("button", { class: "secondary small", onclick: () => addPerson(name.value) }, "Thêm")),
     ...(plan.people.length ? [
-      h("div", { class: "meta" }, "Các món còn lại (không ghi riêng) chia cho"),
-      whoButtons(restPeople(), setRest),
-      h("div", { class: "meta", style: "margin-bottom:6px" }, "Từng món (chạm để sửa)"),
+      h("div", { class: "meta" }, "Món chung chia cho"),
+      whoButtons(restPeople(), setRest, "rest", "Món chung chia cho"),
+      h("div", { class: "meta", style: "margin-bottom:6px" }, "Từng món"),
       ...state.receipt.items.map(planLine),
       h("div", { class: "plan-line", style: "padding-top:10px" },
         plan.treats.map((t, k) => h("div", { class: "undo" }, h("span", {}, treatText(t)),
@@ -804,6 +1084,7 @@ function renderPlan() {
   ].filter(Boolean));
   renderPlanQuestions();
   $("calc-btn").disabled = !plan.people.length;
+  planUi.before = structuredClone(plan); // what "Hoàn tác" goes back to after the next change
 }
 
 $("calc-btn").addEventListener("click", calculate);
@@ -842,13 +1123,220 @@ function renderResult(r) {
   ));
   const diff = res.rounding_diff;
   $("result").replaceChildren(...[
-    r.check.ok ? null : h("div", { class: "banner warn" }, `⚠ Hóa đơn chưa khớp (${mismatchText(r.check)}): đang chia theo tổng in trên hóa đơn, số tiền có thể sai.`),
+    r.check.ok ? null : h("div", { class: "banner warn" }, `Hóa đơn còn lệch (${mismatchText(r.check)}). Đang chia theo tổng in trên hóa đơn, nên số tiền có thể sai.`),
     ...shares,
     r.instruction.treats.length ? h("div", { class: "meta" }, r.instruction.treats.map(treatText).join("; ")) : null,
-    h("div", { class: "meta" }, `Tổng hóa đơn ${vnd(res.total)} · làm tròn ${diff >= 0 ? "+" : "−"}${vnd(Math.abs(diff))}`),
-    h("div", { class: "meta" }, state.parse ? engineLine("Hiểu câu bởi", state.parse) : "Người và món chọn bằng tay"),
+    h("div", { class: "meta" }, `Tổng hóa đơn ${vnd(res.total)}` + (diff ? ` · làm tròn ${diff > 0 ? "+" : "−"}${vnd(Math.abs(diff))}` : "")),
+    state.parse ? null : h("div", { class: "meta" }, "Người và món chọn bằng tay"),
   ].filter(Boolean));
-  $("save-bill").textContent = state.editing ? "Cập nhật bill trong sổ" : "Lưu vào sổ nhiều bill";
+  $("save-bill").textContent = state.editing ? "Cập nhật bill trong sổ" : "Lưu vào sổ";
+  renderPay();
+}
+
+// ---------------------------------------------------------------- VietQR: pay back the person who paid
+// Bank accounts are kept on this device only, by name, like the ledger, and survive "Xóa cả sổ".
+// The laptop builds each code (aitra.vietqr, aitra.qr) and keeps nothing; no outside service is used.
+const ACCOUNTS = "aitra-accounts-v1";
+let accounts = {};
+let banks = []; // [{bin, name}] from the laptop's static list
+function loadAccounts() {
+  try {
+    const a = JSON.parse(localStorage.getItem(ACCOUNTS));
+    if (a && typeof a === "object" && !Array.isArray(a)) accounts = a;
+  } catch { /* none */ }
+}
+function storeAccounts() {
+  try { localStorage.setItem(ACCOUNTS, JSON.stringify(accounts)); } catch { /* private mode: keep in memory */ }
+}
+const accountKey = (name) => finalName(cleanName(name));
+const accountOf = (name) => accounts[accountKey(name)];
+const bankName = (bin) => banks.find((b) => b.bin === bin)?.name ?? `BIN ${bin}`;
+const masked = (acc) => "••••" + acc.slice(-4);
+function accountsChanged() {
+  storeAccounts();
+  renderPay();
+  if (ledgerResult?.ok) renderLedgerResult();
+}
+
+function accountForm(name) {
+  const cur = accountOf(name) || {};
+  let bin = cur.bin || "";
+  let other = !!bin && !banks.some((b) => b.bin === bin);
+  const binInput = h("input", { value: other ? bin : "", inputmode: "numeric", maxlength: "6", placeholder: "Mã BIN, 6 số",
+    "aria-label": "Mã BIN của ngân hàng", class: other ? "" : "hidden" });
+  const acc = h("input", { value: cur.account || "", inputmode: "numeric", autocomplete: "off", maxlength: "24",
+    placeholder: "Số tài khoản", "aria-label": `Số tài khoản của ${name}` });
+  const msg = h("div", { class: "meta", role: "status" });
+  const save = async (e) => {
+    const b = other ? binInput.value.trim() : bin;
+    const a = acc.value.replace(/[\s.-]/g, "");
+    if (!b) { msg.textContent = "Chọn ngân hàng."; return; }
+    e.target.disabled = true;
+    try {
+      await postJSON("/api/vietqr", { bin: b, account: a }); // the laptop checks the fields
+    } catch (err) { msg.textContent = err.message; e.target.disabled = false; return; }
+    accounts[accountKey(name)] = { bin: b, account: a };
+    accountsChanged();
+  };
+  return h("div", { class: "account" },
+    h("div", { class: "meta" }, `Tài khoản nhận tiền của ${name}. Chỉ lưu trên điện thoại này.`),
+    h("div", { class: "money-row" },
+      h("select", { "aria-label": "Ngân hàng", onchange: (e) => {
+        other = e.target.value === "other";
+        bin = other ? "" : e.target.value;
+        binInput.classList.toggle("hidden", !other);
+      } },
+        h("option", { value: "", selected: !bin }, "Ngân hàng…"),
+        banks.map((b) => h("option", { value: b.bin, selected: !other && b.bin === bin }, b.name)),
+        h("option", { value: "other", selected: other }, "Ngân hàng khác (nhập BIN)")),
+      binInput),
+    h("div", { class: "money-row" }, acc, h("button", { class: "small", onclick: save }, "Lưu")),
+    cur.bin ? h("button", { class: "link", onclick: () => { delete accounts[accountKey(name)]; accountsChanged(); } }, "Xóa tài khoản này") : null,
+    msg);
+}
+
+// A button that shows or hides the QR code for one transfer, and the box it fills.
+function qrToggle(from, to, amount, note) {
+  const box = h("div", { class: "qr hidden" });
+  const btn = h("button", { class: "secondary small", "aria-label": `Mã QR để ${from} chuyển cho ${to}`, onclick: async () => {
+    if (!box.classList.contains("hidden")) { show(box, false); return; }
+    const a = accountOf(to);
+    show(box, true);
+    box.replaceChildren(h("div", { class: "meta" }, "Đang tạo mã…"));
+    try {
+      const r = await postJSON("/api/vietqr", { bin: a.bin, account: a.account, amount, note });
+      box.replaceChildren(
+        h("img", { src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.svg), alt: `Mã VietQR: ${from} chuyển ${vnd(amount)} cho ${to}` }),
+        h("div", { class: "meta" }, `${from} quét bằng app ngân hàng: ${vnd(amount)} cho ${to}, ${bankName(a.bin)} ${masked(a.account)}. `
+          + "Xem lại tên người nhận và số tiền trong app trước khi chuyển."));
+    } catch (e) { box.replaceChildren(h("div", { class: "meta" }, e.message)); }
+  } }, "QR");
+  return [btn, box];
+}
+
+// Under the amounts: who paid the restaurant, and a code for each person who owes them.
+function renderPay() {
+  const r = state.split;
+  if (!r) { $("pay").replaceChildren(); return; }
+  const names = r.instruction.people;
+  if (!names.includes(state.payTo)) {
+    const saved = names.filter((n) => accountOf(n));
+    state.payTo = saved.length === 1 ? saved[0] : "";
+  }
+  const to = state.payTo;
+  const a = to && accountOf(to);
+  const label = state.receipt?.merchant || "AiTra";
+  const owe = to ? r.result.shares.filter((s) => s.person !== to && s.amount > 0) : [];
+  $("pay").replaceChildren(...[
+    h("h3", {}, "Trả lại bằng VietQR"),
+    h("div", { class: "money-row" },
+      h("select", { "aria-label": "Ai đã trả cho quán?", onchange: (e) => { state.payTo = e.target.value; renderPay(); } },
+        h("option", { value: "", selected: !to }, "Ai đã trả cho quán?"),
+        names.map((n) => h("option", { value: n, selected: n === to }, n)))),
+    to && !a ? accountForm(to) : null,
+    a ? h("div", { class: "meta" }, `Nhận vào ${bankName(a.bin)} ${masked(a.account)} `,
+      h("button", { class: "link", onclick: (e) => e.target.parentElement.after(accountForm(to)) }, "Sửa")) : null,
+    ...(a ? owe.map((s) => {
+      const [btn, box] = qrToggle(s.person, to, s.amount, `${s.person} trả ${to} ${label}`);
+      const paid = handoff.split === r && handoff.to === to && handoff.paid.has(s.person);
+      return [h("div", { class: "pay-row" }, h("span", {}, h("b", {}, s.person), " · ", vnd(s.amount), paid ? h("span", { class: "paid" }, " · Đã trả") : ""), btn), box];
+    }) : []),
+    a && owe.length ? h("button", { id: "handoff-open", style: "width:100%;margin-top:10px", onclick: () => openHandoff(owe, to, label) }, "Đưa máy cho từng người quét") : null,
+    a && !owe.length ? h("div", { class: "meta" }, "Không ai cần trả lại.") : null,
+  ].flat().filter(Boolean));
+}
+
+// ---------------------------------------------------------------- hand the phone round
+// One person per screen: name, amount, the code to scan; "Đã trả" is kept on this phone for this bill.
+// People who pay nothing (treated, or 0) are not in the list. Android's back button closes it.
+const handoff = { list: [], i: 0, to: "", split: null, paid: new Set(), qr: new Map() };
+
+function openHandoff(owe, to, label) {
+  if (handoff.split !== state.split || handoff.to !== to) handoff.paid.clear();
+  Object.assign(handoff, { split: state.split, to, list: owe.map((s) => ({ person: s.person, amount: s.amount, note: `${s.person} trả ${to} ${label}` })) });
+  const next = handoff.list.findIndex((p) => !handoff.paid.has(p.person));
+  handoff.i = next < 0 ? 0 : next;
+  show($("handoff"), true);
+  document.querySelector("main").inert = true;
+  document.documentElement.classList.add("noscroll");
+  history.pushState({ handoff: true }, "");
+  renderHandoff();
+  $("handoff-name").focus();
+}
+
+function closeHandoff(fromHistory = false) {
+  if ($("handoff").classList.contains("hidden")) return;
+  show($("handoff"), false);
+  document.querySelector("main").inert = false;
+  document.documentElement.classList.remove("noscroll");
+  if (!fromHistory && history.state?.handoff) history.back();
+  renderPay(); // the "Đã trả" marks in the list
+  $("handoff-open")?.focus({ preventScroll: true });
+}
+
+async function renderHandoff() {
+  const { list, i, to } = handoff;
+  const p = list[i], a = accountOf(to);
+  const paid = handoff.paid.has(p.person);
+  $("handoff-count").textContent = `${i + 1}/${list.length}`;
+  $("handoff-name").textContent = p.person;
+  $("handoff-to").textContent = `chuyển cho ${to}`;
+  $("handoff-amount").textContent = vnd(p.amount);
+  $("handoff-bank").textContent = a ? `${bankName(a.bin)} ${masked(a.account)}. Xem lại tên người nhận và số tiền trong app ngân hàng trước khi chuyển.` : "";
+  $("handoff-paid").setAttribute("aria-pressed", String(paid));
+  $("handoff-paid").textContent = paid ? "Đã trả" : "Đánh dấu đã trả";
+  $("handoff-prev").disabled = i === 0;
+  $("handoff-next").textContent = i === list.length - 1 ? "Xong" : "Người tiếp theo";
+  const box = $("handoff-qr");
+  if (!a) { box.replaceChildren(); return; }
+  const key = [p.person, p.amount, to, a.bin, a.account].join("|");
+  let svg = handoff.qr.get(key);
+  if (!svg) {
+    box.replaceChildren(h("div", { class: "meta" }, "Đang tạo mã…"));
+    try {
+      svg = (await postJSON("/api/vietqr", { bin: a.bin, account: a.account, amount: p.amount, note: p.note })).svg;
+      handoff.qr.set(key, svg);
+    } catch (e) {
+      if (handoff.list[handoff.i] === p) box.replaceChildren(h("div", { class: "meta" }, e.message));
+      return;
+    }
+    if (handoff.list[handoff.i] !== p) return; // moved on while the code was made
+  }
+  box.replaceChildren(h("img", { src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg),
+    alt: `Mã VietQR: ${p.person} chuyển ${vnd(p.amount)} cho ${to}` }));
+}
+
+function moveHandoff(step) {
+  const j = handoff.i + step;
+  if (j < 0) return;
+  if (j >= handoff.list.length) { closeHandoff(); return; }
+  handoff.i = j;
+  renderHandoff();
+}
+
+$("handoff-close").addEventListener("click", () => closeHandoff());
+$("handoff-prev").addEventListener("click", () => moveHandoff(-1));
+$("handoff-next").addEventListener("click", () => moveHandoff(1));
+$("handoff-paid").addEventListener("click", () => {
+  const p = handoff.list[handoff.i].person;
+  if (handoff.paid.has(p)) handoff.paid.delete(p); else handoff.paid.add(p);
+  renderHandoff();
+});
+window.addEventListener("popstate", () => closeHandoff(true));
+$("handoff").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeHandoff();
+  else if (e.key === "ArrowRight" && e.target.tagName !== "INPUT") moveHandoff(1);
+  else if (e.key === "ArrowLeft" && e.target.tagName !== "INPUT") moveHandoff(-1);
+});
+{ // swipe left for the next person, right for the one before
+  let x0 = null, y0 = 0;
+  $("handoff-card").addEventListener("touchstart", (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, { passive: true });
+  $("handoff-card").addEventListener("touchend", (e) => {
+    if (x0 == null) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    x0 = null;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) moveHandoff(dx < 0 ? 1 : -1);
+  });
 }
 
 // ---------------------------------------------------------------- ledger of several bills
@@ -888,6 +1376,7 @@ function people() {
 
 // Rows still being filled in are not sent.
 const paymentDone = (p) => p.person && p.amount > 0;
+const PAYMENT_TOLERANCE = 500; // aitra.ledger
 const transferDone = (t) => t.sender && t.receiver && t.amount > 0 && finalName(t.sender) !== finalName(t.receiver);
 
 $("save-bill").addEventListener("click", () => {
@@ -899,7 +1388,8 @@ $("save-bill").addEventListener("click", () => {
   else {
     ledger.bills.push({
       id: Date.now(), label: state.receipt.merchant || `Bill ${ledger.bills.length + 1}`,
-      payments: [{ person: "", amount: state.receipt.total || null }], ...data,
+      // The payer chosen for VietQR, or the only person on the bill; otherwise ask.
+      payments: [{ person: state.payTo || (s.instruction.people.length === 1 ? s.instruction.people[0] : ""), amount: state.receipt.total || null }], ...data,
     });
   }
   closeBill();
@@ -949,11 +1439,12 @@ function billCard(b) {
         ledgerChanged();
       } }),
       h("span", { class: "total" }, vnd(b.receipt.total))),
-    b.checkOk ? null : h("div", { class: "gap bad" }, "⚠ Hóa đơn này chưa khớp lúc chia."),
+    b.checkOk ? null : h("div", { class: "gap bad" }, "Hóa đơn này còn lệch lúc chia."),
     h("div", { class: "meta shares" }),
     h("div", { class: "meta" }, "Ai đã trả cho quán?"),
     b.payments.map((p, i) => h("div", { class: "money-row" },
-      personSelect(p.person, "Ai trả?", (v) => { p.person = v; ledgerChanged(); }),
+      Object.assign(personSelect(p.person, "Ai trả?", (v) => { p.person = v; ledgerChanged(true); }),
+        { className: !p.person && p.amount > 0 ? "need" : "" }),
       moneyInput(p.amount, (v) => { p.amount = v; ledgerChanged(); }, { "aria-label": "Số tiền trả quán" }),
       h("button", { class: "icon", "aria-label": "Xóa khoản trả", onclick: () => { b.payments.splice(i, 1); ledgerChanged(true); } }, "×"))),
     h("div", { class: "gap paid" }),
@@ -984,6 +1475,7 @@ function renderPeople() {
   const marks = (n) => n.normalize("NFD").length;
   const pairs = names.flatMap((a, i) => names.slice(i + 1).filter((b) => fold(a) === fold(b))
     .map((b) => (marks(b) > marks(a) ? [a, b] : [b, a])));
+  if (pairs.length) $("ledger-tools").open = true; // a likely double name is worth seeing
   let from = "", into = "";
   const extra = h("input", { class: "wide", placeholder: "Người trả giùm, không ăn", "aria-label": "Thêm người", maxlength: "60" });
   $("people").replaceChildren(...[
@@ -1008,15 +1500,21 @@ function renderLedgerResult() {
   const out = $("settle");
   if (r.error) { showError(out, r.error); return; }
   r.bills.forEach((s, i) => {
+    // Amounts that match once the payer is chosen: the only thing missing is who paid.
+    const unnamed = ledger.bills[i]?.payments.filter((p) => !p.person && p.amount > 0).reduce((a, p) => a + p.amount, 0) ?? 0;
+    s.needPayer = !s.ok && unnamed > 0 && Math.abs(s.gap - unnamed) <= PAYMENT_TOLERANCE;
     const card = $("bills").children[i];
     card.querySelector(".shares").textContent = "Mỗi người: " + Object.entries(s.shares).map(([p, a]) => `${p} ${vnd(a)}`).join(" · ");
     const gap = card.querySelector(".gap.paid");
     gap.className = "gap paid " + (s.ok ? "ok" : "bad");
-    gap.textContent = s.ok ? "✓ Đã trả đủ" : s.gap > 0 ? `Còn thiếu ${vnd(s.gap)}, chưa rõ ai trả` : `Trả dư ${vnd(-s.gap)} so với bill`;
+    gap.textContent = s.ok ? "Đã trả đủ" : s.needPayer ? "Chọn ai đã trả cho quán" : s.gap > 0 ? `Còn thiếu ${vnd(s.gap)}, chưa rõ ai trả` : `Trả dư ${vnd(-s.gap)} so với bill`;
   });
   if (!r.ok) {
-    const bad = r.bills.filter((s) => !s.ok).map((s) => `“${s.label}”`).join(", ");
-    out.replaceChildren(h("div", { class: "banner warn" }, `Chưa tính được: tiền trả quán chưa khớp ở ${bad}.`));
+    const labels = (f) => r.bills.filter((s) => !s.ok && f(s)).map((s) => `“${s.label}”`).join(", ");
+    const bad = labels((s) => !s.needPayer), need = labels((s) => s.needPayer);
+    out.replaceChildren(h("div", { class: "banner warn" },
+      bad ? `Chưa tính được: tiền trả quán chưa khớp ở ${bad}.` : "",
+      need ? `${bad ? " " : ""}Chọn ai đã trả cho quán ở ${need} để tính ai nợ ai.` : ""));
     return;
   }
   const word = (b) => (b > 0 ? `được nhận ${vnd(b)}` : b < 0 ? `phải đưa ${vnd(-b)}` : "xong");
@@ -1025,11 +1523,20 @@ function renderLedgerResult() {
     ledger.transfers.push({ ...t });
     ledgerChanged(true);
   };
-  out.replaceChildren(
-    ...(r.settle_up.length ? r.settle_up.map((t) => h("div", { class: "settle" },
+  const transferRow = (t) => {
+    let qr = [null, null];
+    if (accountOf(t.receiver)) qr = qrToggle(t.sender, t.receiver, t.amount, `AiTra ${t.sender} trả ${t.receiver}`);
+    else {
+      const box = h("div", { class: "hidden" }, accountForm(t.receiver));
+      qr = [h("button", { class: "link", onclick: () => show(box, box.classList.contains("hidden")) }, "Tài khoản nhận"), box];
+    }
+    return [h("div", { class: "settle" },
       h("div", {}, h("b", {}, t.sender), " chuyển ", h("b", {}, t.receiver), h("div", { class: "amount" }, vnd(t.amount))),
-      h("button", { class: "secondary small", onclick: settled(t) }, "Đã chuyển")))
-      : [h("div", { class: "banner ok" }, "✓ Không ai nợ ai.")]),
+      h("div", { class: "row" }, qr[0], h("button", { class: "secondary small", onclick: settled(t) }, "Đã chuyển"))), qr[1]];
+  };
+  out.replaceChildren(
+    ...(r.settle_up.length ? r.settle_up.flatMap(transferRow)
+      : [h("div", { class: "banner ok" }, "Không ai nợ ai.")]),
     h("details", { class: "person" }, h("summary", {}, "Cách tính từng người"),
       h("div", { class: "breakdown" }, r.balances.flatMap((b) => [
         h("span", {}, h("b", {}, b.person), ` · ăn ${vnd(b.share)} · trả quán ${vnd(b.paid)}`
@@ -1063,17 +1570,68 @@ $("clear-ledger").addEventListener("click", () => {
   ledgerChanged(true);
 });
 
+// ---------------------------------------------------------------- an old page after an update
+// The script's URL holds the version it was served with; /api/health gives the laptop's. A tab left
+// open while the app was updated says so, instead of running old code against the new laptop. The
+// bill being worked on and the ledger are in localStorage, so a reload loses nothing but the photo.
+const PAGE_VERSION = new URL(document.currentScript?.src || location.href).searchParams.get("v");
+function checkVersion(hlth) {
+  show($("stale"), !!(PAGE_VERSION && hlth?.page && hlth.page !== PAGE_VERSION));
+}
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible") return;
+  try { checkVersion(await api("/api/health")); } catch { /* laptop away: the jobs code says so */ }
+});
+$("reload").addEventListener("click", () => location.reload());
+
+// ---------------------------------------------------------------- settings: theme
+// theme.js, loaded at the top of the page, applies the choice before the first paint. A laptop that does
+// not serve it yet gets the same rules here, after load.
+const theme = window.aitraTheme || (() => {
+  const KEY = "aitra-theme-v1", CHOICES = ["auto", "light", "dark"];
+  const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+  const choice = () => { let v = null; try { v = localStorage.getItem(KEY); } catch { /* off */ } return CHOICES.includes(v) ? v : "auto"; };
+  const apply = () => {
+    const c = choice(), t = c === "auto" ? (media?.matches ? "dark" : "light") : c;
+    document.documentElement.setAttribute("data-theme", t);
+    document.documentElement.setAttribute("data-theme-choice", c);
+    document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute("content", t === "dark" ? "#202020" : "#f3f3f3"));
+    return t;
+  };
+  const set = (c) => { try { localStorage.setItem(KEY, CHOICES.includes(c) ? c : "auto"); } catch { /* this visit only */ } return apply(); };
+  apply();
+  media?.addEventListener?.("change", apply);
+  return { KEY, choice, set, apply };
+})();
+
+function setSettingsOpen(on) {
+  show($("settings"), on);
+  $("settings-btn").setAttribute("aria-expanded", String(on));
+  if (on) document.querySelector(`#settings input[value="${theme.choice()}"]`).checked = true;
+}
+$("settings-btn").addEventListener("click", () => setSettingsOpen($("settings").classList.contains("hidden")));
+document.querySelectorAll('#settings input[name="theme"]').forEach((r) => r.addEventListener("change", () => theme.set(r.value)));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("settings").classList.contains("hidden")) { setSettingsOpen(false); $("settings-btn").focus(); }
+});
+
 // ---------------------------------------------------------------- init
 (async () => {
   loadLedger();
+  loadAccounts();
   renderChips();
   if (ledger.bills.length) ledgerChanged(true);
   restoreBill();
   try {
     const hlth = await api("/api/health");
+    checkVersion(hlth);
     watchModels(hlth);
     const chain = (es) => es.map((e) => tag(e.name)).join(" → ");
     $("engines").textContent = `đọc: ${chain(hlth.readers)} · hiểu câu: ${chain(hlth.parsers)}`;
+    Object.assign(firstEngine, { read: hlth.readers[0]?.name ?? null, split: hlth.parsers[0]?.name ?? null });
+    banks = await api("/api/banks");
+    if (state.split) renderPay(); // bank names, if a bill was restored before the list came
+    if (ledgerResult?.ok) renderLedgerResult();
     const demos = await api("/api/demo");
     $("demo").replaceChildren(...demos.map((d) => h("option", { value: d.name }, d.label)));
   } catch (e) {

@@ -3,167 +3,349 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f766e">
+<meta name="theme-color" content="#f3f3f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#202020" media="(prefers-color-scheme: dark)">
 <title>AiTra · Chia hóa đơn</title>
+<!-- Before anything is drawn: the theme chosen in "Cài đặt" (Theo máy / Sáng / Tối). -->
+<script src="/theme.js"></script>
 <style>
+  /* Fluent 2 / WinUI 3 look: layered neutral surfaces, 1 px strokes, 4/8 px radius, Windows accent blue.
+     Light tokens here, dark ones below twice: for a chosen theme ([data-theme], set by theme.js before the
+     first paint) and for the system setting when no theme was set. The old names (--bg, --muted…) stay. */
   :root {
-    --bg: #f5f5f4; --card: #ffffff; --text: #1c1917; --muted: #78716c; --line: #e7e5e4;
-    --accent: #0f766e; --accent-text: #ffffff; --accent-soft: #ccfbf1;
-    --ok: #15803d; --ok-soft: #dcfce7; --warn: #b45309; --warn-soft: #fef3c7;
-    --err: #b91c1c; --err-soft: #fee2e2; --input: #fafaf9;
+    color-scheme: light;
+    --mica: #f3f3f3; --card: #ffffff; --card-2: #f9f9f9;
+    --stroke: rgba(0, 0, 0, .0578); --stroke-b: rgba(0, 0, 0, .1622); --divider: rgba(0, 0, 0, .0803);
+    --ctl: rgba(255, 255, 255, .7); --ctl-hover: rgba(249, 249, 249, .5); --ctl-off: #e5e5e5;
+    --field: #ffffff; --field-b: #8a8a8a;
+    --t1: #1a1a1a; --t2: #5d5d5d;
+    --accent: #005fb8; --on-accent: #ffffff; --accent-text: #003e92; --accent-grad: linear-gradient(180deg, #0f6cbd, #005fb8);
+    --ok: #0f7b0f; --ok-soft: #dff6dd; --warn: #8a5100; --warn-soft: #fff4ce; --warn-icon: #9d5d00;
+    --err: #c42b1c; --err-soft: #fde7e9; --info-soft: #f6f6f6;
+    --wash-a: rgba(0, 95, 184, .14); --wash-b: rgba(120, 90, 220, .08);
+    /* old names */
+    --bg: var(--mica); --text: var(--t1); --muted: var(--t2); --line: var(--divider); --input: var(--field); --accent-soft: var(--ctl);
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --mica: #202020; --card: #2b2b2b; --card-2: #272727;
+    --stroke: rgba(255, 255, 255, .0698); --stroke-b: rgba(255, 255, 255, .0465); --divider: rgba(255, 255, 255, .0837);
+    --ctl: rgba(255, 255, 255, .0605); --ctl-hover: rgba(255, 255, 255, .0837); --ctl-off: #3a3a3a;
+    --field: #2d2d2d; --field-b: #9a9a9a;
+    --t1: #ffffff; --t2: #c5c5c5;
+    --accent: #60cdff; --on-accent: #000000; --accent-text: #99ebff; --accent-grad: linear-gradient(180deg, #7ad6ff, #60cdff);
+    --ok: #6ccb5f; --ok-soft: #393d1b; --warn: #fce100; --warn-soft: #433519; --warn-icon: #fce100;
+    --err: #ff99a4; --err-soft: #442726; --info-soft: #2b2b2b;
+    --wash-a: rgba(96, 205, 255, .13); --wash-b: rgba(150, 120, 255, .09);
   }
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0c0a09; --card: #1c1917; --text: #f5f5f4; --muted: #a8a29e; --line: #292524;
-      --accent: #2dd4bf; --accent-text: #042f2e; --accent-soft: #134e4a;
-      --ok: #4ade80; --ok-soft: #14532d; --warn: #fbbf24; --warn-soft: #451a03;
-      --err: #f87171; --err-soft: #450a0a; --input: #0c0a09;
+    :root:not([data-theme]) {
+      color-scheme: dark;
+      --mica: #202020; --card: #2b2b2b; --card-2: #272727;
+      --stroke: rgba(255, 255, 255, .0698); --stroke-b: rgba(255, 255, 255, .0465); --divider: rgba(255, 255, 255, .0837);
+      --ctl: rgba(255, 255, 255, .0605); --ctl-hover: rgba(255, 255, 255, .0837); --ctl-off: #3a3a3a;
+      --field: #2d2d2d; --field-b: #9a9a9a;
+      --t1: #ffffff; --t2: #c5c5c5;
+      --accent: #60cdff; --on-accent: #000000; --accent-text: #99ebff; --accent-grad: linear-gradient(180deg, #7ad6ff, #60cdff);
+      --ok: #6ccb5f; --ok-soft: #393d1b; --warn: #fce100; --warn-soft: #433519; --warn-icon: #fce100;
+      --err: #ff99a4; --err-soft: #442726; --info-soft: #2b2b2b;
+      --wash-a: rgba(96, 205, 255, .13); --wash-b: rgba(150, 120, 255, .09);
     }
   }
   * { box-sizing: border-box; }
+  html { background: var(--mica); }
   body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    margin: 0; color: var(--t1); min-height: 100vh;
+    background: radial-gradient(110% 420px at 100% 0%, var(--wash-a), transparent 70%),
+      radial-gradient(90% 360px at 0% 0%, var(--wash-b), transparent 70%), var(--mica);
+    background-repeat: no-repeat; background-color: var(--mica);
+    font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, "Noto Sans", sans-serif;
     -webkit-text-size-adjust: 100%;
   }
-  main { max-width: 560px; margin: 0 auto; padding: 16px 16px 48px; }
-  header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 4px 0 16px; }
-  h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
-  h1 span { color: var(--accent); }
-  .engines { font-size: 12px; color: var(--muted); text-align: right; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
-  .card h2 { font-size: 15px; margin: 0 0 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+  main { max-width: 560px; margin: 0 auto; padding: 0 16px 48px; }
+  .num, .amount, .sums, .breakdown, td.amt input { font-variant-numeric: tabular-nums; }
+
+  /* title bar: app icon, name, settings */
+  .titlebar { display: flex; align-items: center; gap: 10px; min-height: 52px; }
+  .titlebar svg.appicon { width: 20px; height: 20px; flex: none; }
+  .titlebar h1 { font-size: 13px; font-weight: 600; margin: 0; flex: 1 1 auto; }
+  .titlebar button.icon svg { width: 20px; height: 20px; }
+  .engines, #tech-lines { font-size: 13px; color: var(--t2); }
+  details.tech { margin: 8px 4px 0; }
+  details.tech summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-size: 13px; color: var(--t2); }
+  button.or-link { margin-top: 8px; }
+  .flyout { margin-bottom: 12px; }
+  .segmented { display: flex; border: 1px solid var(--stroke); border-bottom-color: var(--stroke-b); border-radius: 4px; overflow: hidden; background: var(--ctl); }
+  .segmented label { flex: 1 1 0; position: relative; display: flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 8px; cursor: pointer; }
+  .segmented label + label { border-left: 1px solid var(--divider); }
+  .segmented input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .segmented label:has(input:checked) { background-color: var(--accent); background-image: var(--accent-grad); color: var(--on-accent); font-weight: 600; }
+  .segmented label:has(input:focus-visible) { box-shadow: inset 0 0 0 2px var(--t1), inset 0 0 0 4px var(--card); }
+
+  .card { background: var(--card); border: 1px solid var(--stroke); border-radius: 8px; padding: 16px; margin-bottom: 12px; }
+  .card h2 { font-size: 20px; line-height: 28px; margin: 0 0 12px; color: var(--t1); font-weight: 600; }
   .hidden { display: none !important; }
+
+  /* buttons: accent (default), standard (.secondary), hyperlink (.link), icon; every one at least 44 px */
   button {
-    font: inherit; border: 0; border-radius: 10px; padding: 12px 16px; cursor: pointer;
-    background: var(--accent); color: var(--accent-text); font-weight: 600; min-height: 44px;
+    font: inherit; border: 1px solid rgba(255, 255, 255, .08); border-bottom-color: rgba(0, 0, 0, .4); border-radius: 4px;
+    padding: 10px 16px; cursor: pointer; min-height: 44px; font-weight: 600;
+    background-color: var(--accent); background-image: var(--accent-grad); color: var(--on-accent);
   }
-  button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--line); }
-  button.small { padding: 6px 10px; min-height: 34px; font-size: 14px; }
-  button:disabled { opacity: 0.45; cursor: default; }
+  button.secondary, .pick label.secondary {
+    background: var(--ctl); color: var(--t1); border: 1px solid var(--stroke); border-bottom-color: var(--stroke-b); font-weight: 400;
+  }
+  button.small { padding: 6px 12px; min-height: 44px; font-size: 14px; }
+  button:disabled { background: var(--ctl-off); color: var(--t2); border-color: transparent; cursor: default; }
+  button[aria-busy="true"] { background-color: var(--accent); background-image: var(--accent-grad); color: var(--on-accent); }
+  button.secondary[aria-busy="true"] { background: var(--ctl); color: var(--t1); }
+  :focus-visible { outline: 2px solid var(--t1); outline-offset: 2px; box-shadow: 0 0 0 2px var(--mica); }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .grow { flex: 1 1 auto; }
   .upload {
-    display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 120px;
-    border: 2px dashed var(--line); border-radius: 12px; color: var(--muted); cursor: pointer; overflow: hidden;
+    display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 96px;
+    border: 1px dashed var(--field-b); border-radius: 8px; color: var(--t2); overflow: hidden; background: var(--card-2);
     margin-bottom: 12px; text-align: center; padding: 8px;
   }
-  .upload img { max-height: 220px; max-width: 100%; border-radius: 8px; }
-  .upload input { display: none; }
+  .upload img { max-height: 220px; max-width: 100%; border-radius: 4px; }
+  /* Two ways in (phone test, 16 Dec): Chromium on Android offers no camera for an input with a list of
+     types and no capture, so the camera has its own input. */
+  .pick { margin-bottom: 12px; flex-wrap: nowrap; }
+  .pick label {
+    flex: 1 1 0; display: flex; align-items: center; justify-content: center; text-align: center; cursor: pointer;
+    border-radius: 4px; padding: 10px 12px; min-height: 44px; font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, .08); border-bottom-color: rgba(0, 0, 0, .4);
+    background-color: var(--accent); background-image: var(--accent-grad); color: var(--on-accent);
+  }
+  /* the file inputs stay in the page so Tab reaches them; the label beside each one is what shows */
+  .pick { position: relative; }
+  .pick .file-in { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none; }
+  .pick label:has(+ .file-in:focus-visible) { outline: 2px solid var(--t1); outline-offset: 2px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .field-label { display: block; font-size: 14px; color: var(--t2); margin: -4px 0 6px; }
+  label.or { display: block; }
+  #photo-msg { margin-bottom: 12px; }
+  .wait { margin-top: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+  .wait .meta { margin-top: 2px; }
   select, input, textarea {
     /* 16px or more: iOS Safari zooms the page when a smaller field gets focus */
-    font: inherit; font-size: 16px; color: var(--text); background: var(--input); border: 1px solid var(--line);
-    border-radius: 8px; padding: 8px 10px; min-height: 40px; width: 100%;
+    font: inherit; font-size: 16px; color: var(--t1); background: var(--field);
+    border: 1px solid var(--stroke); border-bottom: 1px solid var(--field-b);
+    border-radius: 4px; padding: 8px 10px; min-height: 44px; width: 100%;
   }
+  input:focus, textarea:focus, select:focus { border-bottom: 2px solid var(--accent); }
   textarea { min-height: 76px; resize: vertical; }
-  .or { font-size: 14px; color: var(--muted); margin: 14px 0 8px; }
-  .banner { border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 15px; }
-  .banner.ok { background: var(--ok-soft); color: var(--ok); }
-  .banner.warn { background: var(--warn-soft); color: var(--warn); }
-  .banner.err { background: var(--err-soft); color: var(--err); }
-  .suggest { border: 1px solid var(--warn); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
+  .or { font-size: 14px; color: var(--t2); margin: 16px 0 8px; }
+
+  /* One message style, as the WinUI InfoBar: tinted by severity, 1 px stroke, an icon, text in body colour */
+  .banner, .suggest, .ask {
+    position: relative; border-radius: 4px; border: 1px solid var(--stroke); padding: 11px 12px 11px 40px;
+    margin-bottom: 12px; font-size: 15px; color: var(--t1); background: var(--info-soft);
+  }
+  .banner::before, .suggest::before, .ask::before {
+    content: "i"; position: absolute; left: 12px; top: 13px; width: 16px; height: 16px; border-radius: 50%;
+    font: 700 11px/16px system-ui, sans-serif; text-align: center; color: var(--on-accent); background: var(--accent);
+  }
+  .banner.ok { background: var(--ok-soft); }
+  .banner.ok::before { content: "✓"; background: var(--ok); color: var(--card); }
+  .banner.warn, .suggest, .ask { background: var(--warn-soft); }
+  .banner.warn::before, .suggest::before, .ask::before { content: "!"; background: var(--warn-icon); color: var(--card); }
+  .banner.err { background: var(--err-soft); }
+  .banner.err::before { content: "×"; background: var(--err); color: var(--card); }
+  .banner .spinner { margin-right: 4px; }
   .suggest p { margin: 0 0 8px; }
+  .ask .row { margin-top: 4px; }
+
   table { width: 100%; border-collapse: collapse; font-size: 15px; }
-  td { padding: 4px 2px; vertical-align: middle; }
+  td { padding: 3px 2px; vertical-align: middle; }
+  th { font-size: 12px; font-weight: 400; color: var(--t2); text-align: left; padding: 0 2px 2px 9px; }
+  th.qty { text-align: center; padding-left: 2px; }
+  th.amt { text-align: right; padding-right: 9px; }
   td.qty { width: 54px; }
   td.amt { width: 108px; }
-  td.del { width: 36px; }
-  td input { padding: 6px 7px; min-height: 42px; }
+  td.del { width: 44px; }
+  td input { padding: 6px 7px; min-height: 44px; }
   td.qty input { text-align: center; }
-  td.amt input { text-align: right; font-variant-numeric: tabular-nums; }
-  tr.suspect td input { border-color: var(--warn); background: var(--warn-soft); }
-  tr.sep td { border-top: 1px solid var(--line); padding-top: 8px; }
-  .label { color: var(--muted); }
-  .vatinc { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
-  .vatinc input { width: auto; min-height: 0; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
-  .chip { font-size: 13px; padding: 6px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--text); border: 0; min-height: 0; font-weight: 500; }
-  button.icon { background: transparent; color: var(--muted); padding: 0; width: 36px; min-height: 42px; font-size: 20px; font-weight: 400; }
-  button.link { background: transparent; color: var(--accent); padding: 6px 4px; min-height: 36px; font-size: 14px; text-decoration: underline; text-underline-offset: 3px; }
+  td.amt input { text-align: right; }
+  tr.suspect td input { border-color: var(--warn-icon); background: var(--warn-soft); }
+  tr.sep td { border-top: 1px solid var(--divider); padding-top: 8px; }
+  .label { color: var(--t2); }
+  .vatinc { font-size: 13px; color: var(--t2); display: flex; align-items: center; gap: 8px; min-height: 32px; }
+  .vatinc input { width: 20px; height: 20px; min-height: 0; accent-color: var(--accent); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
+  .chip { font-size: 14px; padding: 6px 12px; min-height: 44px; font-weight: 400; background: var(--ctl); color: var(--t1); border: 1px solid var(--stroke); border-bottom-color: var(--stroke-b); }
+  button.icon { background: transparent; color: var(--t2); padding: 0; width: 44px; min-height: 44px; font-size: 20px; font-weight: 400; border: 0; display: inline-flex; align-items: center; justify-content: center; }
+  button.link { background: transparent; color: var(--accent-text); border: 0; padding: 6px 8px; min-height: 44px; font-size: 14px; font-weight: 400; margin-left: -8px; }
   tr.hint td { padding: 0 2px 6px; font-size: 13px; color: var(--warn); }
-  .undo { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; color: var(--muted); margin-top: 6px; }
-  .sums { font-size: 14px; color: var(--muted); margin-top: 8px; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; font-variant-numeric: tabular-nums; }
+  tr.hint.info td { color: var(--t2); }
+  tr.attach td { padding: 4px 2px 8px; }
+  .money-row select.need { border-color: var(--warn-icon); border-bottom-color: var(--warn-icon); }
+  .undo { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; color: var(--t2); margin-top: 6px; }
+  .sums { font-size: 14px; color: var(--t2); margin-top: 8px; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; }
   .sums .bad { color: var(--warn); font-weight: 600; }
+  /* Pinned photo (phone test, 16 Dec): its height follows the visible part of the screen (--vvh, smaller
+     while the keyboard is up), and the rows it would cover get room below them (--photo-h). */
   .photo { margin-bottom: 10px; background: var(--card); }
-  .photo[open] { position: sticky; top: 0; z-index: 2; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
-  .photo summary { color: var(--accent); font-size: 14px; padding: 8px 0; cursor: pointer; }
-  .photo div { max-height: 36vh; overflow: auto; border-radius: 8px; }
+  .photo.open { position: sticky; top: 0; z-index: 2; padding-bottom: 8px; border-bottom: 1px solid var(--divider); }
+  .photo > button.link { padding: 8px 8px; font-size: 14px; }
+  #photo-box { max-height: calc(var(--vvh, 100vh) * 0.3); overflow: auto; border-radius: 4px; }
   .photo img { width: 100%; display: block; }
   .photo img.zoom { width: 220%; }
-  .understood { font-size: 14px; color: var(--muted); margin: 12px 0 0; padding: 0; list-style: none; }
-  .understood b { color: var(--text); font-weight: 600; }
-  .who { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
-  .who button { min-height: 40px; padding: 6px 14px; border-radius: 999px; font-size: 15px; font-weight: 500; background: transparent; color: var(--muted); border: 1px solid var(--line); }
-  .who button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); border-color: var(--accent); font-weight: 600; }
-  .who button .x { color: var(--muted); margin-left: 6px; }
-  .plan-line { border-top: 1px solid var(--line); }
-  .plan-line summary { list-style: none; cursor: pointer; padding: 10px 0; display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+  #sums { margin-bottom: var(--photo-h, 0px); }
+  #step-receipt input { scroll-margin-top: calc(var(--photo-h, 0px) + 8px); }
+  .understood { font-size: 14px; color: var(--t2); margin: 12px 0 0; padding: 0; list-style: none; }
+  .understood b { color: var(--t1); font-weight: 600; }
+  /* names: ToggleButton (who shares a dish), filled when on */
+  .who { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+  .who button { min-height: 44px; padding: 6px 14px; font-size: 15px; font-weight: 400; background: var(--ctl); color: var(--t1); border: 1px solid var(--stroke); border-bottom-color: var(--stroke-b); }
+  .who button[aria-pressed="true"] { background-color: var(--accent); background-image: var(--accent-grad); color: var(--on-accent); border-color: rgba(255, 255, 255, .08); border-bottom-color: rgba(0, 0, 0, .4); font-weight: 600; }
+  .who button .x { color: var(--t2); margin-left: 6px; }
+  .plan-line { border-top: 1px solid var(--divider); }
+  details.plan-line { border: 1px solid var(--stroke); border-radius: 8px; background: var(--card-2); margin-bottom: 6px; }
+  details.plan-line[open] { background: var(--card); }
+  details.plan-line > :not(summary) { margin-left: 12px; margin-right: 12px; }
+  details.plan-line > :last-child { margin-bottom: 10px; }
+  .plan-line summary { list-style: none; cursor: pointer; padding: 10px 12px; min-height: 56px; display: flex; justify-content: space-between; gap: 12px; align-items: center; }
   .plan-line summary::-webkit-details-marker { display: none; }
-  .plan-line summary .owners { text-align: right; color: var(--accent); font-weight: 600; }
+  .plan-line summary .dish { flex: 1 1 auto; min-width: 0; }
+  .plan-line summary .owners { display: block; font-size: 14px; color: var(--accent-text); font-weight: 600; }
   .plan-line summary .unsaid { display: block; font-size: 13px; color: var(--warn); }
-  .plan-line summary .owners.rest { color: var(--muted); font-weight: 400; }
+  .plan-line summary .owners.rest { color: var(--t2); font-weight: 400; }
+  .plan-line summary .end { display: flex; align-items: center; gap: 8px; color: var(--t2); font-size: 14px; white-space: nowrap; }
+  .plan-line summary .chev { width: 16px; height: 16px; flex: none; transition: transform .15s; }
+  .plan-line[open] summary .chev { transform: rotate(180deg); }
+  .tags { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+  .tag { display: inline-flex; align-items: center; min-height: 44px; padding-left: 12px; border-radius: 4px; background: var(--ctl); border: 1px solid var(--stroke); }
+  .tag button.icon { width: 40px; font-size: 18px; }
+  .undo-bar { position: sticky; bottom: 8px; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px;
+    padding: 4px 4px 4px 12px; border-radius: 8px; background: var(--t1); color: var(--mica); font-size: 14px; }
+  .undo-bar button.link { color: var(--mica); font-weight: 600; text-decoration: underline; margin: 0; }
   .counts { display: grid; grid-template-columns: 1fr 72px; gap: 6px; align-items: center; margin: 4px 0 8px; }
   .counts input { text-align: center; }
-  .ask { border: 1px solid var(--warn); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; font-size: 15px; }
-  .bill { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+  .bill { border: 1px solid var(--stroke); border-radius: 8px; padding: 12px; margin-bottom: 12px; background: var(--card-2); }
   .bill .head { display: flex; gap: 8px; align-items: center; }
   .bill .head input { font-weight: 600; min-width: 0; }
-  .bill .head .total { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .bill .head .total { font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .money-row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
   .money-row select { flex: 1 1 0; min-width: 0; padding-left: 6px; padding-right: 2px; }
   .money-row input { flex: 0 0 108px; width: 108px; text-align: right; font-variant-numeric: tabular-nums; }
   .money-row input.wide { flex: 1 1 auto; width: auto; min-width: 0; text-align: left; }
-  .money-row .arrow { color: var(--muted); }
-  h3 { font-size: 15px; margin: 18px 0 4px; }
+  .money-row .arrow { color: var(--t2); }
+  h3 { font-size: 15px; font-weight: 600; margin: 20px 0 6px; }
+  h3.first { margin-top: 0; }
+  details.tools { margin-top: 20px; border-top: 1px solid var(--divider); }
+  details.tools summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--accent-text); font-size: 14px; }
   .gap { font-size: 14px; margin-top: 8px; }
   .gap.ok { color: var(--ok); }
   .gap.bad { color: var(--warn); font-weight: 600; }
-  .settle { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); padding: 10px 0; }
-  .person { border-bottom: 1px solid var(--line); padding: 10px 0; }
+  /* the code itself stays dark on white, with a quiet zone, in both themes, so it scans */
+  .qr img { display: block; width: 100%; max-width: 280px; margin: 8px auto; background: #fff; padding: 12px; border-radius: 8px; }
+  /* hand the phone round: one screen per person, large type, the code dark on white */
+  html.noscroll { overflow: hidden; }
+  .handoff { position: fixed; inset: 0; z-index: 10; max-width: 560px; margin: 0 auto; overflow: auto; display: flex; flex-direction: column; gap: 8px;
+    padding: 4px 16px calc(16px + env(safe-area-inset-bottom)); background: var(--mica); box-shadow: 0 0 0 100vmax var(--mica); }
+  .handoff-bar { display: flex; align-items: center; justify-content: space-between; min-height: 48px; }
+  .handoff-card { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 2px; touch-action: pan-y; }
+  .handoff-name { font-size: 28px; line-height: 1.2; font-weight: 600; }
+  .handoff-name:focus { outline: none; }
+  .handoff-to { font-size: 15px; color: var(--t2); }
+  .handoff-amount { font-size: 40px; line-height: 1.15; font-weight: 700; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
+  .handoff-qr { width: 100%; }
+  .handoff-qr img { max-width: min(300px, 44vh); }
+  .handoff-nav { flex-wrap: nowrap; }
+  .handoff-nav button { flex: 1 1 0; }
+  #handoff-paid[aria-pressed="true"] { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); font-weight: 600; }
+  .pay-row .paid { color: var(--ok); font-weight: 600; }
+  .account { border: 1px solid var(--stroke); border-radius: 8px; padding: 4px 12px 12px; margin-top: 8px; background: var(--card-2); }
+  .pay-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--divider); }
+  .settle { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--divider); padding: 10px 0; }
+  .person { border-bottom: 1px solid var(--divider); padding: 10px 0; }
   .person:last-child { border-bottom: 0; }
-  .person summary { display: flex; justify-content: space-between; align-items: baseline; cursor: pointer; list-style: none; color: var(--text); font-size: 16px; }
+  .person summary { display: flex; justify-content: space-between; align-items: baseline; cursor: pointer; list-style: none; color: var(--t1); font-size: 16px; min-height: 32px; }
   .person summary::-webkit-details-marker { display: none; }
-  .amount { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .breakdown { font-size: 14px; color: var(--muted); margin-top: 6px; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; font-variant-numeric: tabular-nums; }
-  .meta { font-size: 13px; color: var(--muted); margin-top: 10px; }
-  @media (max-width: 420px) { main { padding: 12px 10px 48px; } .card { padding: 14px 12px; } }
+  .amount { font-size: 22px; line-height: 1.25; font-weight: 600; white-space: nowrap; }
+  .breakdown { font-size: 14px; color: var(--t2); margin-top: 6px; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; }
+  .meta { font-size: 13px; color: var(--t2); margin-top: 10px; }
+  @media (max-width: 420px) { main { padding: 0 10px 48px; } .card { padding: 14px 12px; } }
   .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } }
+  /* flat when the phone asks for less transparency or more contrast */
+  @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+    body { background: var(--mica); }
+    button, .pick label, .segmented label:has(input:checked), .who button[aria-pressed="true"] { background-image: none; }
+  }
 </style>
 </head>
 <body>
 <main>
-  <header>
-    <h1>Ai<span>Tra</span></h1>
-    <div class="engines" id="engines"></div>
+  <header class="titlebar">
+    <svg class="appicon" viewBox="0 0 20 20" aria-hidden="true"><defs>
+      <linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb347"/><stop offset="1" stop-color="#f07b1f"/></linearGradient>
+      <linearGradient id="gb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff7a6b"/><stop offset="1" stop-color="#d9433b"/></linearGradient></defs>
+      <path d="M2.5 2.5h6.6l-1.3 2.6 1.3 2.6-1.3 2.6 1.3 2.6-1.3 2.6.9 1.9H4a1.5 1.5 0 0 1-1.5-1.5z" fill="url(#ga)"/>
+      <path d="M11 2.5h5a1.5 1.5 0 0 1 1.5 1.5v13.5h-6.1l1-1.9-1.3-2.6 1.3-2.6-1.3-2.6 1.3-2.6z" fill="url(#gb)"/>
+      <path d="M4.6 6.5h2.4M4.6 9.5h2M13.2 6.5h2.4M13.4 9.5h2.2" stroke="#fff" stroke-opacity=".9" stroke-width="1.2" stroke-linecap="round"/></svg>
+    <h1>AiTra</h1>
+    <button class="icon" id="settings-btn" aria-label="Cài đặt" aria-expanded="false" aria-controls="settings">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="10" cy="10" r="2.5"/><path d="M10 2.5l1.3 1.9 2.2-.6.6 2.2 2.2.6-.6 2.2 1.8 1.2-1.8 1.2.6 2.2-2.2.6-.6 2.2-2.2-.6L10 17.5l-1.3-1.9-2.2.6-.6-2.2-2.2-.6.6-2.2L2.5 10l1.8-1.2-.6-2.2 2.2-.6.6-2.2 2.2.6z"/></g></svg>
+    </button>
   </header>
+  <section class="card flyout hidden" id="settings" aria-labelledby="settings-title">
+    <h2 id="settings-title">Cài đặt</h2>
+    <div class="meta" id="theme-label" style="margin:0 0 6px">Giao diện</div>
+    <div class="segmented" role="radiogroup" aria-labelledby="theme-label">
+      <label><input type="radio" name="theme" value="auto">Theo máy</label>
+      <label><input type="radio" name="theme" value="light">Sáng</label>
+      <label><input type="radio" name="theme" value="dark">Tối</label>
+    </div>
+  </section>
   <div id="model-status" class="hidden" role="status"></div>
+  <div id="stale" class="banner warn hidden" role="status">Laptop đã có bản mới của trang.
+    <button class="small" id="reload">Tải lại trang</button></div>
 
   <section class="card" id="step-photo">
-    <h2>1 · Ảnh hóa đơn</h2>
-    <label class="upload" id="upload">
-      <input type="file" id="file" accept="image/jpeg,image/png,image/webp">
-      <span id="upload-hint">Chạm để chụp hoặc chọn ảnh</span>
+    <h2>Ảnh hóa đơn</h2>
+    <div class="upload" id="upload">
+      <span id="upload-hint">Chụp cả tờ hóa đơn, thẳng và đủ sáng</span>
       <img id="preview" class="hidden" alt="Ảnh hóa đơn">
-    </label>
+    </div>
+    <div class="row pick">
+      <label for="camera">Chụp ảnh</label>
+      <input type="file" id="camera" accept="image/*" capture="environment" class="file-in">
+      <label for="file" class="secondary">Chọn ảnh có sẵn</label>
+      <input type="file" id="file" accept="image/jpeg,image/png,image/webp" class="file-in">
+    </div>
+    <div id="photo-msg" class="banner err hidden" role="alert"></div>
     <button id="read-btn" disabled style="width:100%">Đọc hóa đơn</button>
-    <div class="or">hoặc thử với hóa đơn mẫu</div>
-    <div class="row">
-      <select id="demo" class="grow"></select>
-      <button id="demo-btn" class="secondary">Dùng mẫu</button>
+    <div id="read-wait" class="wait hidden" aria-hidden="true">
+      <div id="read-time"></div>
+      <div class="meta">Có thể tắt màn hình, mở lại vẫn chạy tiếp.</div>
+    </div>
+    <div id="read-status" class="sr" role="status"></div>
+    <button type="button" class="link or-link" id="demo-open" aria-expanded="false" aria-controls="demo-box">Chưa có hóa đơn? Thử với hóa đơn mẫu</button>
+    <div id="demo-box" class="hidden">
+      <label class="or" for="demo">Hóa đơn mẫu</label>
+      <div class="row">
+        <select id="demo" class="grow"></select>
+        <button id="demo-btn" class="secondary">Dùng mẫu</button>
+      </div>
     </div>
   </section>
 
   <section class="card hidden" id="step-receipt">
-    <h2>2 · Kiểm tra hóa đơn</h2>
+    <h2>Hóa đơn</h2>
     <div class="meta" id="read-info"></div>
-    <details class="photo hidden" id="photo">
-      <summary>Xem ảnh để so (chạm vào ảnh để phóng to)</summary>
-      <div><img id="photo-img" alt="Ảnh hóa đơn"></div>
-    </details>
+    <div id="read-fallback" class="banner warn hidden"></div>
+    <div class="photo hidden" id="photo">
+      <button type="button" class="link" id="photo-toggle" aria-expanded="false" aria-controls="photo-box">▸ Xem ảnh để so</button>
+      <div id="photo-box" class="hidden"><img id="photo-img" alt="Ảnh hóa đơn (chạm để phóng to)"></div>
+    </div>
     <div id="check-banner" role="status"></div>
     <div id="suggest" class="suggest hidden"></div>
     <table id="receipt-table">
+      <thead><tr><th>Món</th><th class="qty">SL</th><th class="amt">Thành tiền</th><th class="del"><span class="sr">Xóa</span></th></tr></thead>
       <tbody id="items"></tbody>
       <tbody id="totals"></tbody>
     </table>
@@ -172,40 +354,76 @@
   </section>
 
   <section class="card hidden" id="step-sentence">
-    <h2>3 · Ai trả gì?</h2>
+    <h2>Ai ăn gì?</h2>
+    <label class="field-label" for="sentence">Viết một câu: ai đi ăn, ai ăn món nào, ai bao</label>
     <textarea id="sentence" placeholder="Ví dụ: Phước, Khôi, Nam chia đều, Nam bao"></textarea>
     <div class="chips" id="chips"></div>
+    <div id="sentence-wait" class="meta" role="status"></div>
+    <div id="parse-fallback" class="banner warn hidden" role="status"></div>
     <div id="sentence-msg" class="hidden" role="alert"></div>
-    <button id="split-btn" style="width:100%">Tiếp: xem ai chia món nào</button>
+    <button id="split-btn" style="width:100%">Chia tiền</button>
   </section>
 
   <section class="card hidden" id="step-plan">
-    <h2>4 · Ai chia món nào</h2>
+    <h2>Chia món</h2>
     <div id="plan"></div>
+    <div id="plan-undo" class="undo-bar hidden" role="status"></div>
     <div id="calc-msg" class="hidden" role="alert"></div>
-    <button id="calc-btn" style="width:100%;margin-top:14px">Đúng rồi, tính tiền</button>
+    <button id="calc-btn" style="width:100%;margin-top:14px">Xem mỗi người trả</button>
   </section>
 
   <section class="card hidden" id="step-result">
-    <h2>5 · Mỗi người trả</h2>
+    <h2>Mỗi người trả</h2>
     <div id="result"></div>
-    <button id="save-bill" class="secondary" style="width:100%;margin-top:14px">Lưu vào sổ nhiều bill</button>
+    <div id="pay"></div>
+    <button id="save-bill" class="secondary" style="width:100%;margin-top:14px">Lưu vào sổ</button>
   </section>
 
   <section class="card hidden" id="step-ledger">
-    <h2>Sổ nhiều bill</h2>
+    <h2>Sổ</h2>
+    <h3 class="first">Ai chuyển cho ai</h3>
+    <div id="settle" role="status"></div>
+    <h3>Các bill</h3>
     <div id="bills"></div>
     <button id="next-bill" class="secondary" style="width:100%">+ Thêm bill khác</button>
     <h3>Đã chuyển cho nhau</h3>
     <div id="transfers"></div>
     <button id="add-transfer" class="link">+ Thêm khoản đã chuyển</button>
-    <h3>Người trong sổ</h3>
-    <div id="people"></div>
-    <h3>Ai chuyển cho ai</h3>
-    <div id="settle"></div>
-    <button id="clear-ledger" class="link" style="color:var(--err)">Xóa cả sổ</button>
+    <details class="tools" id="ledger-tools">
+      <summary>Gộp tên, thêm người, xóa sổ</summary>
+      <div id="people"></div>
+      <button id="clear-ledger" class="link" style="color:var(--err)">Xóa cả sổ</button>
+    </details>
   </section>
+
+  <!-- for whoever runs the laptop: which engine answered and how long it took -->
+  <details class="tech" id="tech">
+    <summary>Chi tiết kỹ thuật</summary>
+    <div class="engines" id="engines"></div>
+    <div id="tech-lines"></div>
+  </details>
 </main>
+
+<!-- "Đưa máy cho từng người quét": one person, the amount and the code per screen -->
+<section id="handoff" class="handoff hidden" role="dialog" aria-modal="true" aria-labelledby="handoff-title">
+  <div class="handoff-bar">
+    <h2 id="handoff-title" class="sr">Đưa máy cho từng người quét</h2>
+    <span class="meta" id="handoff-count"></span>
+    <button class="icon" id="handoff-close" aria-label="Đóng">×</button>
+  </div>
+  <div class="handoff-card" id="handoff-card" aria-live="polite">
+    <div class="handoff-name" id="handoff-name" tabindex="-1"></div>
+    <div class="handoff-to" id="handoff-to"></div>
+    <div class="handoff-amount" id="handoff-amount"></div>
+    <div class="qr handoff-qr" id="handoff-qr"></div>
+    <div class="meta" id="handoff-bank"></div>
+  </div>
+  <button class="secondary" id="handoff-paid" aria-pressed="false">Đánh dấu đã trả</button>
+  <div class="row handoff-nav">
+    <button class="secondary" id="handoff-prev">Người trước</button>
+    <button id="handoff-next">Người tiếp theo</button>
+  </div>
+</section>
 
 <script src="/app.js"></script>
 </body>

@@ -19,7 +19,7 @@ def client():
 
 def test_index_and_health(client):
     r = client.get("/")
-    assert r.status_code == 200 and "AiTra" in r.text and 'src="/app.js"' in r.text
+    assert r.status_code == 200 and "AiTra" in r.text and 'src="/app.js?v=' in r.text
     js = client.get("/app.js")
     assert js.status_code == 200 and "javascript" in js.headers["content-type"]
     h = client.get("/api/health").json()
@@ -106,11 +106,21 @@ def test_check_names(sentence, people, missing, invented):
     assert (r.missing, r.invented) == (missing, invented)
 
 
+def test_rest_given_to_one_of_the_listed_names_is_flagged():
+    # everyone has a line, so only this check sees that the rest went to Phước alone. The keyword rules
+    # made this mistake before the 16 Dec fix; any parser still may.
+    sentence = "Phước lẩu thái, Khôi bia tiger, Nam nước ngọt, còn lại chia đều Phước, Khôi, Nam"
+    wrong = SplitInstruction(people=["Phước", "Khôi", "Nam"], default_people=["Phước"],
+                             assignments=[Assignment(item=i, people=[p]) for i, p in enumerate(["Phước", "Khôi", "Nam"])])
+    r = check_names(sentence, wrong, ["Lẩu Thái hải sản", "Bia Tiger", "Nước ngọt"])
+    assert (r.shared, r.shared_rest) == (["Phước", "Khôi", "Nam"], True)
+
+
 @pytest.mark.parametrize("sentence, shared, rest", [
-    # everyone has a line, so only this check sees that the rest went to Phước alone
-    ("Phước lẩu thái, Khôi bia tiger, Nam nước ngọt, còn lại chia đều Phước, Khôi, Nam", ["Phước", "Khôi", "Nam"], True),
-    ("còn lại chia đều cho Phước, Khôi và Nam nha, Linh uống bia tiger", ["Phước", "Khôi", "Nam"], True),
-    ("Lẩu thái chia đều Phước, Khôi, Nam, còn Linh uống bia tiger", ["Phước", "Khôi", "Nam"], False),  # Linh pays too
+    # the keyword rules read these right since the 16 Dec fix, so there is nothing to flag
+    ("Phước lẩu thái, Khôi bia tiger, Nam nước ngọt, còn lại chia đều Phước, Khôi, Nam", [], False),
+    ("còn lại chia đều cho Phước, Khôi và Nam nha, Linh uống bia tiger", [], False),
+    ("Lẩu thái chia đều Phước, Khôi, Nam, còn Linh uống bia tiger", [], False),  # about the Lẩu line: see below
     ("chia đều Phước, Khôi, Nam", [], False),
     ("Phước, Khôi, Nam chia đều, Nam bao", [], False),
     ("Phước lẩu thái, Khôi bia tiger, còn lại chia đều", [], False),
@@ -169,7 +179,7 @@ def test_upload_is_deleted_after_reading():
 
     app = create_app(Engines.of(reader, parse_split, "test", "stub"))
     TestClient(app).post("/api/read", files={"image": ("bill.png", JPEG, "image/png")})
-    assert seen and seen[0].suffix == ".png" and not seen[0].exists()
+    assert seen and seen[0].suffix == ".jpg" and not seen[0].exists()  # the content decides, not the name
 
 
 def test_engine_errors_become_422():
@@ -208,3 +218,45 @@ def test_engines_from_env_chains(monkeypatch):
         monkeypatch.setenv("AITRA_READER", bad)
         with pytest.raises(ValueError):
             engines_from_env()
+
+
+# Phuoc's sentence from the phone test (16 Dec), his own words; the items are made up.
+PHUOC_6 = ("6 người: Phước, Anh, Lộc, Oanh, Huy, Nguyên. Phước bao luôn phần của Anh, Lộc bao luôn phần của Oanh. "
+           "Tiger chia đều cho Phước, Lộc, Huy, Nguyên. Coca chia đều cho Anh và Oanh. redbull là phần của Nguyên. "
+           "Còn lại chia đều.")
+SIX = ["Phước", "Anh", "Lộc", "Oanh", "Huy", "Nguyên"]
+BAR = ["Bia Tiger lon", "Coca Cola", "Redbull", "Lẩu thái", "Mực nướng"]
+
+
+def test_a_group_after_a_line_name_is_about_that_line():
+    # what FT-2 gave: people, treats and the rest right, no line assigned
+    ft2 = SplitInstruction(people=SIX, treats=[{"payer": "Phước", "covers": ["Anh"]}, {"payer": "Lộc", "covers": ["Oanh"]}])
+    r = check_names(PHUOC_6, ft2, BAR)
+    assert (r.shared, r.shared_rest) == ([], False)  # no offer to give the rest to the Tiger group
+    assert [(g.item, g.name, g.said, g.people) for g in r.items] == [
+        (0, "Bia Tiger lon", "Tiger", ["Phước", "Lộc", "Huy", "Nguyên"]), (1, "Coca Cola", "Coca", ["Anh", "Oanh"])]
+    right = ft2.model_copy(update={"assignments": [Assignment(item=0, people=["Phước", "Lộc", "Huy", "Nguyên"])]})
+    assert [g.item for g in check_names(PHUOC_6, right, BAR).items] == [1]  # Tiger is right: nothing to ask
+
+
+@pytest.mark.parametrize("sentence, items, groups, shared", [
+    # two lines match "tiger": no line is pointed at, and the list is still not the rest
+    ("Tiger chia đều cho Phước, Khôi", ["Bia Tiger", "Tiger Crystal"], [], []),
+    # no line matches the words before: as before
+    ("Hôm nay chia đều cho Phước, Khôi", ["Bia Tiger"], [], ["Phước", "Khôi"]),
+    # a person's name before the list is not a line
+    ("Nam bia, Phước chia đều cho Phước, Khôi", ["Bia Tiger", "Phước"], [], ["Phước", "Khôi"]),
+    ("món bia tiger lon thì chia đều Phước, Khôi", ["Tiger"], [(0, ["Phước", "Khôi"])], []),
+    ("phở bò chia đều cho Phước, Khôi", ["Phở gà", "Phở bò tái"], [(1, ["Phước", "Khôi"])], []),
+])
+def test_line_named_before_a_list(sentence, items, groups, shared):
+    r = check_names(sentence, SplitInstruction(people=["Phước", "Khôi", "Nam"]), items)
+    assert [(g.item, g.people) for g in r.items] == groups and r.shared == shared
+
+
+def test_line_group_reaches_the_page(client):
+    receipt = DEMO_RECEIPTS["lau"][1].model_dump()
+    req = {"receipt": receipt, "sentence": "Lẩu thái chia đều Phước, Khôi, Nam, còn Linh uống bia tiger"}
+    names = client.post("/api/split", json=req).json()["names"]
+    # the keyword rules give the Lẩu line to everyone, Linh included
+    assert names["items"] == [{"item": 0, "name": "Lẩu Thái hải sản", "said": "Lẩu thái", "people": ["Phước", "Khôi", "Nam"]}]

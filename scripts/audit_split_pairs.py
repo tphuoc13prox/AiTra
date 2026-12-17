@@ -15,7 +15,8 @@ no notes) goes to ``results/split-data-gen/d2-audit.json``. Pass rule (plan D2):
 ``--second`` is the second audit (Amendment 2026-12-14b of the plan): the 50 pairs fixed in
 ``v1-clean/audit-d2b-sample.json``, with the convention on every screen, and its own marks and
 summary files. The first audit's files stay as they are. ``--extra`` is the same for the 20 code-made
-pairs proposed for FT-2 (Amendment 2026-12-14c of parser-ft-plan.md).
+pairs proposed for FT-2 (Amendment 2026-12-14c of parser-ft-plan.md). ``--ft3`` is the same for the 20 pairs
+restored for FT-3 (Amendment 14j), with the "bao" convention on the screen and a pass rule per part.
 """
 
 from __future__ import annotations
@@ -42,10 +43,16 @@ SECOND = {"pairs": CLEAN / "pairs_train.jsonl", "sample": CLEAN / "audit-d2b-sam
           "marks": CLEAN / "audit-d2b-marks.jsonl", "summary": RESULTS_DIR / "split-data-gen" / "d2b-audit.json"}
 EXTRA = {"pairs": CLEAN / "ft2" / "pairs_train.jsonl", "sample": CLEAN / "ft2" / "audit-extra-sample.json",
          "marks": CLEAN / "ft2" / "audit-extra-marks.jsonl", "summary": RESULTS_DIR / "split-data-gen" / "d2b-extra-audit.json"}
+FT3 = {"pairs": CLEAN / "ft3" / "pairs_train.jsonl", "sample": CLEAN / "ft3" / "audit-ft3-sample.json",
+       "marks": CLEAN / "ft3" / "audit-ft3-marks.jsonl", "summary": RESULTS_DIR / "split-data-gen" / "ft3-restored-audit.json"}
 CONVENTION = ("Quy ước của đáp án:",
               "  - Món mà câu không nhắc tới: chia đều cho tất cả người ở dòng \"Người\".",
               "  - Câu chỉ nói số người: người không có tên được ghi là \"Người 1\", \"Người 2\"…",
               "  Chấm: theo quy ước này, đáp án có đúng với câu không?")
+CONVENTION_FT3 = (*CONVENTION[:-1],
+                  "  - \"X bao <món>\": X trả tiền món đó (dòng \"Bao\"). Món không ghi ai ăn thì chia cho những người",
+                  "    chia phần còn lại, nên có thể nằm ở dòng \"Không nhắc tới\".",
+                  CONVENTION[-1])
 
 
 def require_manifest_s(path: Path) -> None:
@@ -177,7 +184,7 @@ def fixed_sample(path: Path, pairs: Sequence[dict], pairs_path: Path) -> tuple[l
 
 
 def summarize(sample: Sequence[dict], marks: dict[str, dict], pairs_path: Path, seed: int,
-              drawn: dict | None = None) -> dict:
+              drawn: dict | None = None, header: Sequence[str] = CONVENTION) -> dict:
     from aitra.eval.manifest import sha256_file
     from aitra.provenance import provenance
 
@@ -189,15 +196,19 @@ def summarize(sample: Sequence[dict], marks: dict[str, dict], pairs_path: Path, 
     extra, audit_name, pass_min = {}, "D2", PASS_MIN
     if drawn is not None:
         audit_name, pass_min = drawn.get("audit", "D2b"), drawn.get("pass_min", PASS_MIN)
-        config |= {"source": drawn["by_source"], "convention_on_screen": list(CONVENTION)}
+        config |= {"source": drawn["by_source"], "convention_on_screen": list(header)}
         extra = {"right_by_source": {src: {"right": sum(marks[i]["ok"] for i in got), "marked": len(got)}
                                      for src in drawn["by_source"]
                                      for got in [[s["id"] for s in drawn["sample"] if s["source"] == src and s["id"] in marks]]},
                  "wrong_by_pattern": {s["id"]: s["patterns"] for s in drawn["sample"]
                                       if s["id"] in marks and not marks[s["id"]]["ok"]}}
+    passed = len(done) == len(ids) and ok >= pass_min
+    if drawn is not None and drawn.get("pass_min_per_part"):
+        passed = len(done) == len(ids) and all(v["right"] >= drawn["pass_min_per_part"] for v in extra["right_by_source"].values())
+        pass_min = f"{drawn['pass_min_per_part']} of each part's"
     return {"audit": audit_name, **extra, "n_sampled": len(ids), "n_marked": len(done), "right": ok, "wrong": len(done) - ok,
             "pass_rule": f">= {pass_min}/{N_AUDIT if drawn is None else len(ids)} right",
-            "passed": len(done) == len(ids) and ok >= pass_min,
+            "passed": passed,
             "marks": {i: marks[i]["ok"] for i in done},  # ids and marks only: no sentences, no notes
             "provenance": provenance(config, seed)}
 
@@ -213,12 +224,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--source", default="paraphrase", help="pair source to sample ('any' = all)")
     ap.add_argument("--second", action="store_true", help="the second audit: fixed sample, convention on every screen")
     ap.add_argument("--extra", action="store_true", help="20 code-made pairs proposed for FT-2; not part of the 50")
+    ap.add_argument("--ft3", action="store_true", help="20 pairs restored for FT-3 (parser-ft-plan 14j)")
     ap.add_argument("--sample", type=Path, default=None, help="sample file of the second audit")
-    for flag, files in (("--second", SECOND), ("--extra", EXTRA)):
+    for flag, files in (("--second", SECOND), ("--extra", EXTRA), ("--ft3", FT3)):
         if flag in (sys.argv[1:] if argv is None else argv):
             ap.set_defaults(source="any", **files)
     args = ap.parse_args(argv)
-    fixed = args.second or args.extra
+    fixed = args.second or args.extra or args.ft3
+    header = CONVENTION_FT3 if args.ft3 else CONVENTION
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -234,8 +247,8 @@ def main(argv: list[str] | None = None) -> int:
         sample = sample_pairs(pairs, args.n, args.seed)
     if len(sample) < args.n:
         print(f"NOTE: only {len(sample)} '{args.source}' pairs available (< {args.n})")
-    marks = audit(sample, args.marks, ask=input, header=CONVENTION if fixed else ())
-    summary = summarize(sample, marks, args.pairs, args.seed, drawn)
+    marks = audit(sample, args.marks, ask=input, header=header if fixed else ())
+    summary = summarize(sample, marks, args.pairs, args.seed, drawn, header)
     print(f"\nĐã chấm {summary['n_marked']}/{summary['n_sampled']}: đúng {summary['right']}, sai {summary['wrong']}")
     if summary["n_marked"] == summary["n_sampled"]:
         args.summary.parent.mkdir(parents=True, exist_ok=True)

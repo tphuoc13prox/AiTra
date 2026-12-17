@@ -66,3 +66,33 @@ def test_breakdown_counts_and_refuses_real_data_without_the_gate_run(tmp_path: P
     with pytest.raises(SystemExit, match="real test set"):  # the gold is in the held-out folder
         breakdown_main([*args, "--out", str(tmp_path / "p.json")], look_log=log, real_dir=tmp_path)
     assert not log.exists()
+
+
+# Made-up sentences and items only (16 Dec fix; Gate 3 and the end-to-end run were scored before it).
+SHOP = [LineItem(name=n, quantity=1, amount=0) for n in ("Lẩu thái", "Bia Tiger", "Nước ngọt", "Phở bò")]
+
+
+@pytest.mark.parametrize(("sentence", "assignments", "default"), [
+    ("Phước uống nước ngọt, còn lại Phước, Khôi chia đều", [(2, ["Phước"])], None),
+    ("Nam uống nước ngọt, còn lại Phước, Khôi chia đều", [(2, ["Nam"])], ["Phước", "Khôi"]),
+    ("Vy ăn phở bò. Còn lại Phước, Khôi, Nam chia đều", [(3, ["Vy"])], ["Phước", "Khôi", "Nam"]),
+    ("Vy phở bò, phần còn lại để Phước, Khôi share", [(3, ["Vy"])], ["Phước", "Khôi"]),
+    ("Vy phở bò, còn lại chia đều cho Huy Sơn, Lan Anh", [(3, ["Vy"])], ["Huy Sơn", "Lan Anh"]),
+    ("Vy phở bò, Tú bia, Nam nước ngọt, còn lại trừ Vy, Tú", [(1, ["Tú"]), (2, ["Nam"]), (3, ["Vy"])], ["Nam"]),
+])
+def test_names_listed_after_the_rest_share_the_rest(sentence, assignments, default):
+    s = rules_v3.parse_split(sentence, SHOP)
+    assert [(a.item, a.people) for a in s.assignments] == assignments
+    assert s.default_people == default
+
+
+@pytest.mark.parametrize("sentence", [
+    "Vy phở bò, còn lại Nam, Khôi uống nước ngọt",  # Khôi's drink is a clause of its own
+    "Vy phở bò, còn lại Nam, Khôi bao bia",
+    "còn lại Nam, 2 bia Khôi",
+    "Phước, Khôi chia đều",  # no "còn lại": v2 already reads this list
+    "Phước lẩu thái, Khôi, Nam bia",
+])
+def test_other_commas_are_left_to_v2(sentence):
+    assert rules_v3.join_rest_lists(sentence, SHOP) == sentence
+    assert rules_v3.parse_split(sentence, SHOP) == rules.parse_split(sentence, SHOP)

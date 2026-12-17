@@ -18,7 +18,7 @@ LAU = DEMO_RECEIPTS["lau"][1]
 
 
 def photo(data=b"one"):
-    return {"image": ("a.jpg", data, "image/jpeg")}
+    return {"image": ("a.jpg", b"\xff\xd8\xff" + data if data else b"", "image/jpeg")}
 
 
 class SlowReader:

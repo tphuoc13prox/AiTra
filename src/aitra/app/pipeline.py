@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,6 +25,7 @@ from pydantic import BaseModel, ValidationError
 
 from aitra.app.interfaces import Engines, ParseError, ReadError
 from aitra.app.models import Engine, ModelLoadError, is_gpu_oom
+from aitra.app.repair import repair_receipt
 from aitra.calc import SplitError, item_matrix
 from aitra.check import CheckResult
 from aitra.schema import Receipt, SplitInstruction
@@ -40,6 +42,10 @@ class Attempt(BaseModel):
     run_ms: float = 0.0
     error: str | None = None
     unloaded: list[str] = []
+    # The engine's output was refused by the strict parse and read after a repair (aitra.app.repair):
+    # still this engine's answer, not a fallback. ``note`` says what was repaired.
+    repaired: bool = False
+    note: str | None = None
 
 
 class Outcome(BaseModel):
@@ -93,15 +99,29 @@ def _short_error(e: BaseException) -> str:
     return f"{type(e).__name__}: {msg}"[:400]
 
 
-def _run_chain(engines: Engines, chain: list[Engine], args: tuple, accept) -> tuple[Any, list[Attempt], list[BaseException]]:
+def _run_chain(engines: Engines, chain: list[Engine], args: tuple, accept,
+               rescue=None) -> tuple[Any, list[Attempt], list[BaseException]]:
+    """Each engine in turn until one answers. ``rescue(error)`` may still turn a failure into an answer
+    (value, note), before the next engine is tried."""
     attempts: list[Attempt] = []
     errors: list[BaseException] = []
     for eng in chain:
         att = Attempt(engine=eng.name, ok=False)
+        t0 = time.perf_counter()
         try:
-            out, t = engines.models.call(eng, *args)
-            att.load_ms, att.run_ms, att.unloaded = t.load_ms, t.run_ms, t.unloaded
-            value = accept(out)
+            try:
+                out, t = engines.models.call(eng, *args)
+                att.load_ms, att.run_ms, att.unloaded = t.load_ms, t.run_ms, t.unloaded
+                value = accept(out)
+            except Exception as e:  # noqa: BLE001
+                saved = rescue(e) if rescue else None
+                if saved is None:
+                    raise
+                value, att.note = saved
+                att.repaired = True
+                if not att.run_ms:  # the engine raised, so its timing did not come back
+                    att.run_ms = round((time.perf_counter() - t0) * 1000, 1)
+                log.warning("engine %s: output repaired (%s)", eng.name, att.note)
         except Exception as e:  # noqa: BLE001 - any engine failure moves to the next engine
             if not isinstance(e, (ReadError, ParseError, SplitError, ModelLoadError, ValidationError,
                                   json.JSONDecodeError, TypeError)):
@@ -116,8 +136,21 @@ def _run_chain(engines: Engines, chain: list[Engine], args: tuple, accept) -> tu
     return None, attempts, errors
 
 
+def _repair_read(e: BaseException) -> tuple[Receipt, str] | None:
+    """A reader output that is almost a Receipt (aitra.reader.infer.ReaderError carries it as ``raw``)."""
+    raw = getattr(e, "raw", None)
+    if not isinstance(raw, str):
+        return None
+    fixed = repair_receipt(raw)
+    if fixed is None:
+        return None
+    receipt, notes = fixed
+    return receipt, "Đã sửa kết quả đọc: " + (", ".join(notes) if notes else "định dạng")
+
+
 def read(engines: Engines, image_path: Path) -> ReadOutcome:
-    receipt, attempts, errors = _run_chain(engines, engines.readers, (image_path,), lambda out: _coerce(out, Receipt))
+    receipt, attempts, errors = _run_chain(engines, engines.readers, (image_path,), lambda out: _coerce(out, Receipt),
+                                           rescue=_repair_read)
     if receipt is None:
         user = [e for e in errors if isinstance(e, ReadError)]
         if user:
