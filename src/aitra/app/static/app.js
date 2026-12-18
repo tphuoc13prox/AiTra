@@ -7,7 +7,13 @@ const nf = new Intl.NumberFormat("vi-VN");
 const vnd = (n) => nf.format(Math.round(n)) + " ₫";
 const vnd2 = (n) => new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 }).format(n) + " ₫";
 const show = (el, on) => el.classList.toggle("hidden", !on);
-const goTo = (el, block = "start") => el.scrollIntoView({ behavior: "smooth", block });
+// A step opens its own screen (one step per screen); something inside a step opens it and comes into view.
+const goTo = (el, block = "start") => {
+  if (nav.restoring) return; // the draft decides where the page opens
+  const screen = el.closest("main > section.step");
+  if (screen) openScreen(screen.id);
+  if (el !== screen) el.scrollIntoView({ behavior: "smooth", block });
+};
 
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -120,7 +126,8 @@ function saveBill() {
   try {
     if (!state.receipt && !state.job) { localStorage.removeItem(DRAFT); return; }
     const { receipt, check, plan, parse, accepted, editing, job, readFallback } = state;
-    localStorage.setItem(DRAFT, JSON.stringify({ at: Date.now(), receipt, check, plan, parse, accepted, editing, job, readFallback,
+    const step = STEPS.some((s) => s[0] === nav.cur) ? nav.cur : undefined; // optional; older drafts have none
+    localStorage.setItem(DRAFT, JSON.stringify({ at: Date.now(), receipt, check, plan, parse, accepted, editing, job, readFallback, step,
       sentence: $("sentence").value, readInfo: $("read-info").textContent }));
   } catch { /* private mode: only a reload loses the bill */ }
 }
@@ -128,7 +135,8 @@ function saveBill() {
 function restoreBill() {
   let d = null;
   try { d = JSON.parse(localStorage.getItem(DRAFT)); } catch { /* damaged: start empty */ }
-  if (!d || !(Date.now() - d.at < DRAFT_HOURS * 3600e3)) return;
+  if (!d || !(Date.now() - d.at < DRAFT_HOURS * 3600e3)) return null;
+  nav.restoring = true;
   try {
     $("sentence").value = d.sentence || "";
     if (d.receipt) {
@@ -141,11 +149,14 @@ function restoreBill() {
     const job = d.job && { id: d.job.id, state: "running", resumed: true, seconds: (Date.now() - d.at) / 1000 };
     if (d.job?.kind === "read") waitForRead(job);
     else if (job && d.receipt) waitForSentence(job, !!d.accepted);
-    saveBill();
+    return typeof d.step === "string" ? d.step : null; // none: the furthest step reached
   } catch (e) { // saved by another version of this page
     console.error(e);
     localStorage.removeItem(DRAFT);
     closeBill();
+    return null;
+  } finally {
+    nav.restoring = false;
   }
 }
 
@@ -176,15 +187,42 @@ function moneyInput(value, onchange, attrs = {}) {
 }
 
 // ---------------------------------------------------------------- step 1: photo
+// The photo shown on this phone is a smaller copy, turned as the camera meant: a 12 MP camera photo is
+// about 48 MB once drawn, which a phone may drop and not draw again (an empty box), and the copy is kept
+// as data, so it does not depend on an object URL staying alive. The laptop still gets the photo itself.
+const SHOW_PX = 2000;
+let photoSeq = 0;
+async function displayCopy(file) {
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+    const k = Math.min(1, SHOW_PX / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * k);
+    c.height = Math.round(bmp.height * k);
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close?.();
+    return c.toDataURL("image/jpeg", 0.85);
+  } catch { return null; } // a type this browser cannot draw: the photo itself is shown, as before
+}
+
 function setPhoto(file) {
-  if (state.photoUrl) URL.revokeObjectURL(state.photoUrl);
+  const seq = ++photoSeq;
+  if (state.photoUrl?.startsWith("blob:")) URL.revokeObjectURL(state.photoUrl);
   state.file = file || null;
-  state.photoUrl = file ? URL.createObjectURL(file) : null;
+  state.photoUrl = file ? URL.createObjectURL(file) : null; // at once; replaced by the copy when it is ready
   $("read-btn").disabled = !file;
   if (file) $("preview").src = state.photoUrl;
   else { $("preview").removeAttribute("src"); $("file").value = ""; $("camera").value = ""; }
   show($("preview"), !!file);
   show($("upload-hint"), !file);
+  if (file) displayCopy(file).then((copy) => {
+    if (!copy || seq !== photoSeq) return;
+    const old = state.photoUrl;
+    state.photoUrl = copy;
+    $("preview").src = copy;
+    if ($("photo-img").getAttribute("src") === old) $("photo-img").src = copy;
+    URL.revokeObjectURL(old);
+  });
 }
 
 // What the file is, from its first bytes (same rules as aitra.app.photo_type on the laptop): the name
@@ -258,7 +296,7 @@ async function waitForRead(job) {
   const seq = ++loadSeq;
   const current = () => seq === loadSeq;
   if (!job) closeBill(); // the previous bill must not stay on screen if this read fails
-  const photoUrl = job ? null : state.photoUrl;
+  const file = job ? null : state.file; // the photo shown with the bill is taken when the bill comes back
   busy(btn, true, "Đang đọc…");
   readWaits(true);
   sentenceWaits(true); // the sentence can be written while the bill is read
@@ -277,7 +315,7 @@ async function waitForRead(job) {
     const backup = fellBack("read", r);
     $("read-status").textContent = "Đã đọc xong hóa đơn." + (backup ? " " + READ_FALLBACK : "");
     techLine("read", engineLine("Đọc bởi", r));
-    loadReceipt(r.receipt, r.check, "Đọc từ ảnh", photoUrl, backup);
+    loadReceipt(r.receipt, r.check, "Đọc từ ảnh", file && file === state.file ? state.photoUrl : null, backup);
   } catch (e) {
     if (!current()) return;
     state.job = null;
@@ -298,7 +336,9 @@ async function waitForRead(job) {
 // and one status line says when it starts; the end is said by whoever shows the result.
 function readWaits(on) {
   show($("read-wait"), on);
+  show($("wait-to-sentence"), on);
   if (on) { $("read-time").textContent = "Đang gửi ảnh…"; $("read-status").textContent = "Đang đọc hóa đơn, thường dưới 1 phút."; }
+  renderScreens(); // the step indicator says the bill is being read
 }
 
 // While the bill is read: the sentence step is open, its button waits for the bill.
@@ -315,7 +355,6 @@ function sentenceWaits(on) {
 function readFailed(msg, retry) {
   show($("step-receipt"), true);
   show($("receipt-table"), false);
-  show($("photo"), false);
   show($("suggest"), false);
   show($("undo"), false);
   $("sums").replaceChildren();
@@ -381,46 +420,221 @@ function loadReceipt(receipt, check, readInfo, photoUrl, fallback = false) {
   show($("read-fallback"), fallback);
   dropPlan();
   $("read-info").textContent = readInfo || "";
-  setPhotoOpen(false);
-  show($("photo"), false); // shown once the browser can draw it: no empty box for a photo it cannot open
-  const img = $("photo-img");
-  if (photoUrl && img.src === photoUrl && img.complete && img.naturalWidth) show($("photo"), true); // same photo: no new load event
-  else if (photoUrl) img.src = photoUrl;
+  billPhoto(photoUrl, readInfo === "Đọc từ ảnh" ? PHOTO_GONE : NO_PHOTO);
   for (const id of ["receipt-table", "step-receipt", "step-sentence"]) show($(id), true);
   renderChips();
   renderReceipt();
   saveBill();
-  if (document.activeElement === $("sentence")) $("sentence-wait").textContent = "Đã đọc xong hóa đơn, xem ở trên.";
-  else goTo($("step-receipt"));
+  // M5: someone writing the sentence (or further on) stays where they are and is told
+  if (nav.cur === "step-photo" || nav.cur === "step-ledger") goTo($("step-receipt"));
+  else if (nav.cur !== "step-receipt" && !nav.restoring) {
+    if (nav.cur === "step-sentence") $("sentence-wait").textContent = "Đã đọc xong hóa đơn. Viết xong câu thì bấm Chia tiền.";
+    toast("Đã đọc xong hóa đơn. Xem lại ở bước Hóa đơn.");
+  }
 }
 
-$("photo-img").addEventListener("click", (e) => e.target.classList.toggle("zoom"));
-$("photo-img").addEventListener("load", () => show($("photo"), !$("step-receipt").classList.contains("hidden")));
-$("photo-img").addEventListener("error", () => { setPhotoOpen(false); show($("photo"), false); });
-$("photo-toggle").addEventListener("click", () => setPhotoOpen($("photo-box").classList.contains("hidden")));
+// ---------------------------------------------------------------- the photo to compare
+// Beside the steps, never inside them: the left pane on a wide screen, a sheet from the left on a phone
+// ("Xem ảnh"). It shows the photo of the bill being worked on for as long as that bill is open; after a
+// reload there is no photo (it is never stored), and the pane says so instead of showing an empty box.
+const PHOTO_GONE = "Ảnh không còn sau khi tải lại trang.";
+const NO_PHOTO = "Hóa đơn này không có ảnh.";
+const PHOTO_STEPS = ["step-receipt", "step-sentence", "step-plan"];
+const wide = window.matchMedia("(min-width: 900px)");
 
-function setPhotoOpen(on) {
-  $("photo").classList.toggle("open", on);
-  show($("photo-box"), on);
-  $("photo-toggle").setAttribute("aria-expanded", String(on));
-  $("photo-toggle").textContent = on ? "▾ Ẩn ảnh (chạm vào ảnh để phóng to)" : "▸ Xem ảnh để so";
-  visibleHeight();
+function billPhoto(url, none) {
+  const img = $("photo-img");
+  img.classList.remove("zoom");
+  $("photo-zoom").setAttribute("aria-pressed", "false");
+  $("photo-zoom").textContent = "Phóng to";
+  if (url) {
+    if (img.getAttribute("src") !== url) img.src = url;
+    show(img, true);
+    show($("photo-none"), false);
+    show($("photo-zoom"), true);
+  } else {
+    img.removeAttribute("src");
+    show(img, false);
+    $("photo-none").textContent = none || NO_PHOTO;
+    show($("photo-none"), true);
+    show($("photo-zoom"), false);
+  }
+}
+function zoomPhoto(on = !$("photo-img").classList.contains("zoom")) {
+  $("photo-img").classList.toggle("zoom", on);
+  $("photo-zoom").setAttribute("aria-pressed", String(on));
+  $("photo-zoom").textContent = on ? "Vừa khung" : "Phóng to";
+}
+$("photo-img").addEventListener("click", () => zoomPhoto());
+$("photo-zoom").addEventListener("click", () => zoomPhoto());
+$("photo-img").addEventListener("error", () => { if ($("photo-img").getAttribute("src")) billPhoto(null, "Không mở được ảnh này để xem."); });
+
+const sheetOpen = () => $("photo").classList.contains("open");
+function openSheet() {
+  if (sheetOpen() || wide.matches) return;
+  $("photo").classList.add("open");
+  show($("scrim"), true);
+  document.querySelector("main").inert = true;
+  $("photo-toggle").setAttribute("aria-expanded", "true");
+  history.pushState({ sheet: true, screen: nav.cur, n: nav.n }, "");
+  $("photo-close").focus();
+}
+function closeSheet(fromHistory = false) {
+  if (!sheetOpen()) return;
+  $("photo").classList.remove("open");
+  show($("scrim"), false);
+  document.querySelector("main").inert = false;
+  $("photo-toggle").setAttribute("aria-expanded", "false");
+  if (!fromHistory && history.state?.sheet) history.back();
+  if (!$("photo-toggle").classList.contains("hidden")) $("photo-toggle").focus({ preventScroll: true });
+}
+$("photo-toggle").addEventListener("click", openSheet);
+$("photo-close").addEventListener("click", () => closeSheet());
+$("scrim").addEventListener("click", () => closeSheet());
+$("photo").addEventListener("keydown", (e) => { if (e.key === "Escape") closeSheet(); });
+{ // swipe the sheet back to the left (not while the photo is zoomed: then a swipe moves the photo)
+  let x0 = null, y0 = 0;
+  $("photo").addEventListener("touchstart", (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, { passive: true });
+  $("photo").addEventListener("touchend", (e) => {
+    if (x0 == null) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    x0 = null;
+    if (dx < -70 && Math.abs(dx) > 1.5 * Math.abs(dy) && !$("photo-img").classList.contains("zoom")) closeSheet();
+  });
+}
+wide.addEventListener("change", () => { closeSheet(); renderScreens(); });
+
+// ---------------------------------------------------------------- one step per screen
+// Ảnh hóa đơn → Hóa đơn → Ai ăn gì? → Chia món → Mỗi người trả, and "Sổ" as a screen of its own.
+// A step not reached yet stays .hidden (as before) and cannot be opened. Each step opened is an entry in
+// the browser history, so "Quay lại", the browser's back and Android's back all go one step back.
+const STEPS = [["step-photo", "Ảnh hóa đơn"], ["step-receipt", "Hóa đơn"], ["step-sentence", "Ai ăn gì?"],
+  ["step-plan", "Chia món"], ["step-result", "Mỗi người trả"]];
+const SCREENS = [...STEPS.map((s) => s[0]), "step-ledger"];
+const screenName = (id) => STEPS.find((s) => s[0] === id)?.[1] ?? "Sổ";
+const nav = { cur: "step-photo", n: 0, trail: ["step-photo"], restoring: false };
+const reached = (id) => !$(id).classList.contains("hidden");
+
+function openScreen(id, how = "push") {
+  if (!SCREENS.includes(id) || !reached(id)) return;
+  if (id === nav.cur && how === "push") return;
+  closeSheet(true);
+  if (how === "push") {
+    const back = nav.trail.lastIndexOf(id, nav.n - 1); // an earlier entry for it: go back there instead
+    if (back >= 0 && nav.trail.slice(back + 1, nav.n + 1).every((s) => SCREENS.indexOf(s) > SCREENS.indexOf(id))) {
+      history.go(back - nav.n);
+      return;
+    }
+    nav.n += 1;
+    nav.trail.length = nav.n;
+    nav.trail.push(id);
+    history.pushState({ screen: id, n: nav.n }, "");
+  } else {
+    nav.trail[nav.n] = id;
+    history.replaceState({ screen: id, n: nav.n }, "");
+  }
+  showScreen(id);
 }
 
-// Room under the last rows, and above a field brought into view, for the pinned photo.
-function photoHeight() {
-  const open = $("photo").classList.contains("open") && !$("photo").classList.contains("hidden");
-  $("step-receipt").style.setProperty("--photo-h", open ? `${$("photo").offsetHeight}px` : "0px");
+function showScreen(id) {
+  const moved = id !== nav.cur;
+  nav.cur = id;
+  renderScreens();
+  if (!moved) return;
+  window.scrollTo(0, 0);
+  const head = $(id).querySelector("h2");
+  head.tabIndex = -1;
+  head.focus({ preventScroll: true });
+  const i = STEPS.findIndex((s) => s[0] === id);
+  $("step-live").textContent = i >= 0 ? `Bước ${i + 1}/${STEPS.length}: ${screenName(id)}` : "Sổ";
+  saveBill();
 }
-function visibleHeight() {
-  document.documentElement.style.setProperty("--vvh", `${window.visualViewport?.height ?? window.innerHeight}px`);
-  photoHeight();
+
+function renderScreens() {
+  for (const id of SCREENS) $(id).classList.toggle("current", id === nav.cur);
+  const i = STEPS.findIndex((s) => s[0] === nav.cur);
+  const reading = !$("read-wait").classList.contains("hidden");
+  $("step-now").replaceChildren(...(i >= 0
+    ? [`Bước ${i + 1}/${STEPS.length} · `, h("b", {}, screenName(nav.cur)), reading && i !== 0 ? " · đang đọc hóa đơn…" : ""]
+    : [h("b", {}, "Sổ")]));
+  $("step-pips").replaceChildren(...STEPS.map(([id, name], k) => {
+    const can = reached(id) && id !== nav.cur;
+    const label = `Bước ${k + 1}: ${name}` + (id === nav.cur ? " (đang xem)" : reached(id) ? "" : (k === 1 && reading ? " (đang đọc)" : " (chưa tới)"));
+    return h("li", {}, h("button", {
+      class: [reached(id) && k < Math.max(i, 0) ? "done" : "", k === 1 && reading ? "reading" : ""].join(" ").trim(),
+      "aria-label": label, "aria-current": id === nav.cur ? "step" : null, disabled: !can && id !== nav.cur,
+      onclick: () => openScreen(id) }, h("span")));
+  }));
+  show($("stepper"), i >= 0); // "Sổ" is not a step of the bill: its own heading says where you are
+  show($("back-btn"), nav.cur !== "step-photo");
+  show($("ledger-btn"), reached("step-ledger"));
+  if (nav.cur === "step-ledger") $("ledger-btn").setAttribute("aria-current", "page"); else $("ledger-btn").removeAttribute("aria-current");
+  const pane = PHOTO_STEPS.includes(nav.cur);
+  document.body.classList.toggle("with-photo", pane && wide.matches);
+  show($("photo-toggle"), pane && !wide.matches);
+  if (!pane) closeSheet();
 }
-window.visualViewport?.addEventListener("resize", visibleHeight);
-window.addEventListener("resize", visibleHeight);
-document.addEventListener("focusin", () => setTimeout(visibleHeight, 350)); // after the keyboard has come up
-visibleHeight();
-if (window.ResizeObserver) new ResizeObserver(photoHeight).observe($("photo"));
+
+// One step back: the browser's history when this page made the entry, otherwise the step before.
+function stepBack() {
+  if (history.state?.screen && nav.n > 0) { history.back(); return; }
+  const i = SCREENS.indexOf(nav.cur);
+  const before = nav.cur === "step-ledger" ? [...STEPS].reverse().find(([id]) => reached(id))?.[0]
+    : SCREENS.slice(0, i).reverse().find(reached);
+  if (before) openScreen(before, "replace");
+}
+$("back-btn").addEventListener("click", stepBack);
+$("ledger-btn").addEventListener("click", () => openScreen("step-ledger"));
+$("to-sentence").addEventListener("click", () => openScreen("step-sentence"));
+$("wait-to-sentence").addEventListener("click", () => { openScreen("step-sentence"); $("sentence").focus(); });
+
+window.addEventListener("popstate", (e) => {
+  const s = e.state;
+  if (sheetOpen()) closeSheet(true);
+  if (s?.handoff) return;
+  nav.n = s?.n ?? 0;
+  // an entry for a step of a bill that has since been saved or dropped: straight back to the first step
+  if (s?.screen && !reached(s.screen) && nav.n > 0) { history.go(-nav.n); return; }
+  const id = s?.screen && reached(s.screen) ? s.screen : "step-photo";
+  nav.trail[nav.n] = id;
+  if (id !== nav.cur) showScreen(id);
+});
+
+// A step that closes while it is on screen (a new read, a sentence that no longer fits): the nearest
+// step before it that is still open is shown instead.
+const stepsWatch = new MutationObserver(() => {
+  if (!reached(nav.cur)) {
+    const i = SCREENS.indexOf(nav.cur);
+    openScreen(nav.cur === "step-ledger" ? "step-photo" : SCREENS.slice(0, i).reverse().find(reached) || "step-photo", "replace");
+  } else renderScreens();
+});
+for (const id of SCREENS) stepsWatch.observe($(id), { attributes: true, attributeFilter: ["class"] });
+
+// Where the page opens: the step kept with the bill, or the furthest one reached; each step before it
+// gets an entry, so back walks the steps.
+function startScreens(want) {
+  const open = STEPS.map((s) => s[0]).filter(reached);
+  const to = want && reached(want) ? want : open[open.length - 1];
+  history.replaceState({ screen: "step-photo", n: 0 }, "");
+  nav.trail = ["step-photo"];
+  nav.n = 0;
+  for (const id of open.slice(1, open.indexOf(to) + 1)) {
+    nav.n += 1;
+    nav.trail.push(id);
+    history.pushState({ screen: id, n: nav.n }, "");
+  }
+  nav.cur = "";
+  showScreen(to);
+  if (to === "step-photo") window.scrollTo(0, 0);
+}
+
+let toastTimer = 0;
+function toast(text) {
+  $("toast").textContent = text;
+  show($("toast"), true);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => show($("toast"), false), 5000);
+}
 
 // A new sentence or another bill: the assignment no longer belongs to it.
 function dropPlan() {
@@ -1621,7 +1835,7 @@ document.addEventListener("keydown", (e) => {
   loadAccounts();
   renderChips();
   if (ledger.bills.length) ledgerChanged(true);
-  restoreBill();
+  startScreens(restoreBill());
   try {
     const hlth = await api("/api/health");
     checkVersion(hlth);

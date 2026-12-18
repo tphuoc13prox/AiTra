@@ -71,22 +71,37 @@ def test_missing_subtotal_is_explained():
 INDEX = APP_JS.with_name("index.html")
 
 
-def test_pinned_photo_leaves_the_rows_visible():
-    """Phone test, 16 Dec: the open photo hid "Tổng trên hóa đơn" and cut "Tạm tính". The panel is sized
-    from the visible height (keyboard up), the last rows get room below them, and a field brought into
-    view stops below the panel. Checked in a browser at 375x812, 375x420 and 414x736."""
-    css, js = INDEX.read_text(encoding="utf-8"), APP_JS.read_text(encoding="utf-8")
-    assert "#sums { margin-bottom: var(--photo-h, 0px); }" in css
-    assert "scroll-margin-top: calc(var(--photo-h, 0px) + 8px)" in css
-    assert "max-height: calc(var(--vvh, 100vh) * 0.3)" in css
-    assert 'visualViewport?.addEventListener("resize", visibleHeight)' in js
-    assert "<details" not in css.split("<body>")[1].split('id="step-sentence"')[0]  # no <details> panel in step 2
-
-
-def test_photo_panel_appears_only_when_the_photo_can_be_drawn():
-    js = APP_JS.read_text(encoding="utf-8")
-    assert '$("photo-img").addEventListener("load"' in js and '$("photo-img").addEventListener("error"' in js
-    assert "show($(\"photo\"), !!photoUrl)" not in js
+def test_the_photo_is_beside_the_steps_not_inside_them():
+    """Phone tests 16 and 17 Dec: the photo pinned inside "Hóa đơn" hid rows and sums and left a blank block.
+    Since 18 Dec it is a pane of its own: a sheet from the left on a phone ("Xem ảnh"), the left column on a
+    wide screen, on the steps Hóa đơn, Ai ăn gì? and Chia món. Its image is shown only when it can be drawn,
+    and a bill without one (reloaded page, sample bill, typed in) says so instead of showing an empty box."""
+    page, js = INDEX.read_text(encoding="utf-8"), APP_JS.read_text(encoding="utf-8")
+    body = page.split("<body>")[1]
+    pane = body.split('<aside class="photo-pane" id="photo"')[1].split("</aside>")[0]
+    for id_ in ("photo-box", "photo-img", "photo-none", "photo-zoom", "photo-close"):
+        assert f'id="{id_}"' in pane
+    assert body.index('id="photo"') < body.index("<main>")  # not inside any step
+    assert 'id="photo-toggle"' in body.split('<nav class="stepper"')[1].split("</nav>")[0]  # "Xem ảnh" by the step name
+    for gone in ("photo-scope", "--photo-h", "--vvh", "setPhotoOpen", "Ẩn ảnh"):
+        assert gone not in page and gone not in js
+    assert '@media (min-width: 900px)' in page and "body.with-photo { display: grid;" in page
+    assert "body.with-photo .photo-pane { position: sticky;" in page
+    assert 'const PHOTO_STEPS = ["step-receipt", "step-sentence", "step-plan"];' in js
+    assert 'document.body.classList.toggle("with-photo", pane && wide.matches);' in js
+    assert 'show($("photo-toggle"), pane && !wide.matches);' in js
+    sheet = js.split("function openSheet() {")[1].split("\n}")[0]
+    assert 'history.pushState({ sheet: true, screen: nav.cur, n: nav.n }, "");' in sheet
+    assert 'document.querySelector("main").inert = true;' in sheet
+    close = js.split("function closeSheet(fromHistory = false) {")[1].split("\n}")[0]
+    assert "if (!fromHistory && history.state?.sheet) history.back();" in close
+    for way in ('$("photo-close").addEventListener("click", () => closeSheet());', '$("scrim").addEventListener("click", () => closeSheet());',
+                'if (e.key === "Escape") closeSheet();', "if (sheetOpen()) closeSheet(true);"):
+        assert way in js
+    assert '"Ảnh không còn sau khi tải lại trang."' in js and '"Hóa đơn này không có ảnh."' in js
+    assert 'billPhoto(photoUrl, readInfo === "Đọc từ ảnh" ? PHOTO_GONE : NO_PHOTO);' in js
+    assert '$("photo-img").addEventListener("error"' in js
+    assert "#photo-box img.zoom { width: 250%;" in page and '$("photo-img").addEventListener("click", () => zoomPhoto());' in js
 
 
 def test_page_files_revalidate_and_carry_the_version(monkeypatch, tmp_path):
@@ -284,7 +299,9 @@ def test_sentence_can_be_written_while_the_bill_is_read():
     waits = read.split("function sentenceWaits(on) {")[1].split("\n}")[0]
     assert 'if (on) show($("step-sentence"), true);' in waits and "btn.disabled = on;" in waits
     load = js.split("function loadReceipt(")[1].split("\n}")[0]
-    assert 'if (document.activeElement === $("sentence"))' in load and 'else goTo($("step-receipt"));' in load
+    assert 'if (nav.cur === "step-photo" || nav.cur === "step-ledger") goTo($("step-receipt"));' in load
+    assert 'toast("Đã đọc xong hóa đơn. Xem lại ở bước Hóa đơn.");' in load
+    assert '<button type="button" class="link hidden" id="wait-to-sentence">Viết câu trong lúc chờ</button>' in page
     assert 'sentence: $("sentence").value' in js.split("function saveBill() {")[1].split("\n}")[0]
 
 
@@ -359,7 +376,7 @@ def test_a_backup_read_or_parse_is_said_on_the_step_not_only_in_the_details():
         assert not any(w in text for w in ("VLM", "OCR", "model", "rules", "Qwen"))
     # the read: shown on the step, said once to screen readers, kept in the draft and restored
     assert '$("read-status").textContent = "Đã đọc xong hóa đơn." + (backup ? " " + READ_FALLBACK : "");' in js
-    assert 'loadReceipt(r.receipt, r.check, "Đọc từ ảnh", photoUrl, backup);' in js
+    assert 'loadReceipt(r.receipt, r.check, "Đọc từ ảnh", file && file === state.file ? state.photoUrl : null, backup);' in js
     load = js.split("function loadReceipt(")[1].split("\n}")[0]
     assert 'show($("read-fallback"), fallback);' in load and "readFallback: fallback" in load
     assert "job, readFallback," in js and "loadReceipt(d.receipt, d.check, d.readInfo, null, d.readFallback === true);" in js
@@ -391,3 +408,98 @@ def test_a_backup_read_whose_total_is_the_sum_of_its_lines_gets_no_green_banner(
     # the flag is set before the check is drawn, from the read or from the restored draft
     assert "readFallback: fallback" in js.split("function loadReceipt(")[1].split("\n}")[0]
     assert "loadReceipt(d.receipt, d.check, d.readInfo, null, d.readFallback === true);" in js
+
+
+def test_the_photo_to_compare_is_drawn_from_a_smaller_copy():
+    """Phone test 17 Dec: the photo was not drawn. It is shown from a copy of at most 2000 px, turned as the
+    camera meant and kept as data, so it does not hang on a 12 MP decode or on an object URL; the laptop
+    still gets the photo itself, and a bill gets the photo still chosen when it comes back."""
+    js = APP_JS.read_text(encoding="utf-8")
+    copy = js.split("async function displayCopy(file) {")[1].split("\n}")[0]
+    assert 'createImageBitmap(file, { imageOrientation: "from-image" })' in copy
+    assert 'c.toDataURL("image/jpeg", 0.85)' in copy and "const SHOW_PX = 2000;" in js
+    assert 'fd.append("image", state.file);' in js  # the laptop reads the photo itself, not the copy
+    assert 'if (state.photoUrl?.startsWith("blob:")) URL.revokeObjectURL(state.photoUrl);' in js
+    assert 'loadReceipt(r.receipt, r.check, "Đọc từ ảnh", file && file === state.file ? state.photoUrl : null, backup);' in js
+
+
+def test_one_step_per_screen_with_back_by_button_and_history():
+    """Phuoc, 18 Dec: no long scrolling page. Only the current step is shown; a step not reached yet cannot be
+    opened; "Quay lại" in the title bar, the browser's back and Android's back go one step back (one history
+    entry per step); focus moves to the step heading and the step is announced; the main action of each step
+    sits in a bar at the bottom; "Sổ" is a screen of its own."""
+    page, js = INDEX.read_text(encoding="utf-8"), APP_JS.read_text(encoding="utf-8")
+    assert "main > section.step:not(.current) { display: none; }" in page
+    assert '<section class="card step current" id="step-photo">' in page
+    for id_ in ("step-receipt", "step-sentence", "step-plan", "step-result", "step-ledger"):
+        assert f'<section class="card step hidden" id="{id_}">' in page
+    bar = page.split('<header class="titlebar">')[1].split("</header>")[0]
+    assert '<button class="icon hidden" id="back-btn" aria-label="Quay lại">' in bar and 'id="ledger-btn" aria-label="Sổ"' in bar
+    assert '<ol class="pips" id="step-pips"></ol>' in page and '<div id="step-live" class="sr" aria-live="polite"></div>' in page
+    for btn in ('<div class="cmdbar"><button id="read-btn" disabled>Đọc hóa đơn</button></div>',
+                '<div class="cmdbar"><button id="to-sentence">Tiếp: Ai ăn gì?</button></div>',
+                '<div class="cmdbar"><button id="split-btn">Chia tiền</button></div>',
+                '<div class="cmdbar"><button id="calc-btn">Xem mỗi người trả</button></div>',
+                '<div class="cmdbar"><button id="save-bill">Lưu vào sổ</button></div>'):
+        assert btn in page
+    # the bar reaches the card's edges at every width (cards are narrower-padded on phones)
+    assert "margin: 14px calc(-1 * var(--pad-x)) calc(-1 * var(--pad-y));" in page and ".card { --pad-x: 12px; --pad-y: 14px; }" in page
+    for step in page.split('class="card step')[1:]:  # the bar is the last thing in its step
+        sec = step.split("</section>")[0]
+        if 'class="cmdbar"' in sec:
+            assert sec.rstrip().endswith("</div>") and sec.rindex('class="cmdbar"') > sec.rindex("<button") - 40
+    # every jump between steps goes through one place
+    go = js.split("const goTo = (el, block = \"start\") => {")[1].split("\n};")[0]
+    assert 'const screen = el.closest("main > section.step");' in go and "if (screen) openScreen(screen.id);" in go
+    open_ = js.split('function openScreen(id, how = "push") {')[1].split("\n}")[0]
+    assert "if (!SCREENS.includes(id) || !reached(id)) return;" in open_  # locked steps stay locked
+    assert 'history.pushState({ screen: id, n: nav.n }, "");' in open_ and "history.go(back - nav.n);" in open_
+    shown = js.split("function showScreen(id) {")[1].split("\n}")[0]
+    assert 'head.focus({ preventScroll: true });' in shown and '$("step-live").textContent' in shown
+    assert '$("back-btn").addEventListener("click", stepBack);' in js
+    assert "if (history.state?.screen && nav.n > 0) { history.back(); return; }" in js
+    pop = js.split('window.addEventListener("popstate", (e) => {')[1].split("\n});")[0]
+    assert "if (sheetOpen()) closeSheet(true);" in pop and "if (s?.handoff) return;" in pop
+    assert 'show($("back-btn"), nav.cur !== "step-photo");' in js  # on the first step back leaves the app
+    assert 'show($("stepper"), i >= 0);' in js  # no step strip on "Sổ"
+    # back from "Sổ" after saving: the bill's steps are gone, so straight to the first step, not through each
+    assert "if (s?.screen && !reached(s.screen) && nav.n > 0) { history.go(-nav.n); return; }" in pop
+    # a step that closes while shown gives way to the nearest open step before it
+    assert "for (const id of SCREENS) stepsWatch.observe($(id), { attributes: true, attributeFilter: [\"class\"] });" in js
+
+
+def test_the_draft_reopens_the_step_it_was_on():
+    """The draft (aitra-bill-v1) keeps the step as one optional field; a draft without it (older page) opens
+    the furthest step reached, and back walks the steps before it."""
+    js = APP_JS.read_text(encoding="utf-8")
+    save = js.split("function saveBill() {")[1].split("\n}")[0]
+    assert 'const step = STEPS.some((s) => s[0] === nav.cur) ? nav.cur : undefined;' in save and "readFallback, step," in save
+    restore = js.split("function restoreBill() {")[1].split("\n}")[0]
+    assert 'return typeof d.step === "string" ? d.step : null; // none: the furthest step reached' in restore
+    assert "nav.restoring = true;" in restore and "nav.restoring = false;" in restore
+    assert "startScreens(restoreBill());" in js
+    start = js.split("function startScreens(want) {")[1].split("\n}")[0]
+    assert "const to = want && reached(want) ? want : open[open.length - 1];" in start
+    assert 'history.pushState({ screen: id, n: nav.n }, "");' in start
+
+
+def test_the_background_bloom_keeps_text_readable_and_goes_flat_when_asked():
+    """Phuoc, 18 Dec: a stronger gradient behind the app (Windows 11 bloom), CSS only; cards stay solid;
+    text over the bloom stays at 4.5:1; flat for reduced transparency or more contrast."""
+    css = INDEX.read_text(encoding="utf-8").split("</style>")[0]
+    b = _blocks(css)
+
+    def lum(hex_: str) -> float:
+        c = [int(hex_[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        c = [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+    for name in ("light", "dark"):
+        t = {**b["light"], **b[name]}
+        for bloom in ("--bloom-1", "--bloom-2", "--bloom-3"):
+            for fg in ("--t1", "--t2"):
+                hi, lo = sorted((lum(t[fg]), lum(t[bloom])), reverse=True)
+                assert (hi + 0.05) / (lo + 0.05) >= 4.5, (name, fg, bloom)
+    layer = css.split("body::before {")[1].split("}")[0]
+    assert "position: fixed" in layer and "var(--bloom-1)" in layer and "url(" not in layer
+    assert "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { body::before { background: var(--mica); } }" in css

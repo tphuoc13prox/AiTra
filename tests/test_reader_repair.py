@@ -134,3 +134,67 @@ def test_repaired_flag_reaches_the_page():
     body = client.post("/api/read", files={"image": ("a.jpg", b"\xff\xd8\xff fake", "image/jpeg")}).json()
     assert body["engine"] == "vlm" and body["attempts"][0]["repaired"] is True and body["attempts"][0]["ok"] is True
     assert body["check"]["ok"] and body["receipt"]["items"][0]["name"] == "Rau muống"
+
+
+# ---------------------------------------------------------------- 18 Dec: a food-delivery slip
+
+DISH = '{"name":"Cơm gà xối mỡ","quantity":1,"unit_price":null,"amount":65000}'
+DRINK = '{"name":"Trà đào","quantity":1,"unit_price":null,"amount":25000}'
+
+
+def test_option_lines_without_an_amount_are_dropped():
+    out = raw(DISH + ',{"name":"Ít cơm [+0đ]","quantity":0},{"name":"Thêm nước mắm","quantity":0,"unit_price":null},'
+              '{"name":"Không hành"},' + DRINK, total="90000")
+    assert extract_receipt(out) is None  # quantity 0 and no amount: refused by the strict parse
+    receipt, notes = repair_receipt(out)
+    assert [item(i) for i in receipt.items] == [("Cơm gà xối mỡ", 1, None, 65000), ("Trà đào", 1, None, 25000)]
+    assert notes == [NOTES["options"]] and receipt.total == 90000
+
+
+@pytest.mark.parametrize("line", [
+    '{"name":"Topping","quantity":2}',  # a quantity: not an option line, nothing to invent
+    '{"name":"Topping","quantity":0,"unit_price":5000}',  # a price: not an option line either
+])
+def test_lines_with_a_quantity_or_price_but_no_amount_are_not_dropped(line):
+    assert repair_receipt(raw(DISH + "," + line, total="65000")) is None
+
+
+def test_printed_zero_lines_get_quantity_one():
+    out = raw(DISH + ',{"name":"Quà tặng: khăn ướt","quantity":0,"amount":0},'
+              '{"name":"Ống hút","amount":0},' + DRINK, total="90000")
+    receipt, notes = repair_receipt(out)
+    assert [item(i) for i in receipt.items][1:3] == [("Quà tặng: khăn ướt", 1, None, 0), ("Ống hút", 1, None, 0)]
+    assert len(receipt.items) == 4 and notes == [NOTES["zero_lines"]]
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("Cơm gà xối mỡ\u0645\u0646", "Cơm gà xối mỡ"),  # Arabic letters at the end of a word
+    ("Bún \u0628\u0644 chả", "Bún chả"),  # in the middle: the space left behind is collapsed
+    ("Trà sữa 珍珠 size L", "Trà sữa size L"),
+    ("Phở\u200f bò", "Phở bò"),  # an invisible right-to-left mark
+    ("Bánh \u0661\u0662 cái", "Bánh cái"),  # Arabic-Indic digits
+    ("Phở bò tái, nạm (L) - 50% đá & ₫", "Phở bò tái, nạm (L) - 50% đá & ₫"),  # Vietnamese and punctuation stay
+    ("Đậu hũ chiên – “giòn”", "Đậu hũ chiên – “giòn”"),
+    ("Pho\u0302\u0301 bo\u0300", "Pho\u0302\u0301 bo\u0300"),  # decomposed Vietnamese marks stay
+    ("\u0645\u0646", "\u0645\u0646"),  # nothing would be left: kept as it was
+])
+def test_letters_of_other_scripts_are_dropped_from_names(name, expected):
+    out = raw(json.dumps({"name": name, "quantity": 1, "amount": 10000}, ensure_ascii=False) + ',{"name":"x","quantity":0}',
+              total="10000")
+    receipt, notes = repair_receipt(out)
+    assert receipt.items[0].name == expected and (NOTES["script"] in notes) == (expected != name)
+
+
+def test_the_delivery_slip_shape_is_read_with_all_three_repairs(tmp_path):
+    out = raw('{"name":"Cơm gà\u0645","quantity":1,"unit_price":null,"amount":65000},{"name":"Ít cơm [+0đ]","quantity":0},'
+              '{"name":"Quà tặng\u0628","quantity":0},{"name":"Thẻ cào","quantity":0,"amount":0},' + DRINK, total="90000")
+    a = pipeline.read(engines(out), tmp_path / "a.jpg").attempts[0]
+    assert a.ok and a.repaired and a.note == ("Đã sửa kết quả đọc: bỏ dòng tùy chọn 0đ, dòng 0đ để số lượng 1, "
+                                              "bỏ ký tự lạ trong tên")
+
+
+def test_a_repair_that_would_leave_no_items_still_falls_back(tmp_path):
+    out = raw('{"name":"Ít cơm [+0đ]","quantity":0},{"name":"Quà tặng","quantity":0}', total="0")
+    assert repair_receipt(out) is None
+    got = pipeline.read(engines(out), tmp_path / "a.jpg")
+    assert got.engine == "ocr" and [(a.engine, a.ok, a.repaired) for a in got.attempts] == [("vlm", False, False), ("ocr", True, False)]

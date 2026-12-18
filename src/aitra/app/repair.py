@@ -12,6 +12,17 @@ were swapped and the names began with the shop's item code. Repairs, in order:
    reading fits the schema (a fractional unit price).
 3. A leading 5-7 digit item code and its space are dropped from item names.
 
+Phone test, 18 Dec, a food-delivery slip: 0 d option lines under a dish ("[+0đ]" choices, a free
+gift) came out as items with quantity 0 and no amount, and two names ended in Arabic letters.
+
+4. Option lines: an item with no amount, quantity 0 or none, and no unit price is dropped (nothing
+   to pay, nothing to invent). If no item is left, the repair fails and the next engine reads.
+5. Printed 0 d lines: an item with amount 0 and quantity 0 or none keeps its 0 and gets quantity 1,
+   so it stays on the bill where the user sees it and can delete it.
+6. Letters of other scripts (Arabic, CJK, Cyrillic, ...) and invisible format marks are removed from
+   item names; Vietnamese letters and marks, ASCII digits, punctuation and symbols such as ₫ stay,
+   and the spaces left behind are collapsed. A name that would become empty is kept as it was.
+
 Nothing else is changed: no amount is computed or invented (an amount of 0 stays for the user to
 fix), and the result goes through the same Receipt validation and the usual check and review.
 """
@@ -21,6 +32,7 @@ from __future__ import annotations
 import itertools
 import json
 import re
+import unicodedata
 from typing import Any
 
 from pydantic import ValidationError
@@ -38,7 +50,43 @@ NOTES = {
     "numbers": "số có chữ số 0 ở đầu",
     "swapped": "đổi chỗ số lượng và đơn giá",
     "codes": "bỏ mã hàng ở đầu tên",
+    "options": "bỏ dòng tùy chọn 0đ",
+    "zero_lines": "dòng 0đ để số lượng 1",
+    "script": "bỏ ký tự lạ trong tên",
 }
+# First word of the Unicode name of punctuation and symbols that belong to another script.
+_OTHER_SCRIPTS = {"ARABIC", "HEBREW", "CJK", "IDEOGRAPHIC", "HIRAGANA", "KATAKANA", "HANGUL", "THAI", "LAO",
+                  "KHMER", "CYRILLIC", "GREEK", "DEVANAGARI", "BENGALI", "TAMIL", "SYRIAC", "ARMENIAN", "GEORGIAN"}
+
+
+def _keep_char(c: str) -> bool:
+    if c.isascii():
+        return True
+    cat, name = unicodedata.category(c), unicodedata.name(c, "")
+    if cat.startswith("L"):
+        return name.startswith("LATIN")
+    if cat.startswith("M"):
+        return name.startswith("COMBINING")  # Vietnamese marks when the text is decomposed
+    if cat.startswith("N"):
+        return False  # digits of other scripts (ASCII digits are kept above)
+    if cat in ("Cf", "Co", "Cn", "Cs"):
+        return False  # invisible direction marks, private use, unassigned
+    return name.split(" ", 1)[0] not in _OTHER_SCRIPTS
+
+
+def _latin_name(name: str) -> str:
+    kept = " ".join("".join(c if _keep_char(c) else " " for c in name).split())
+    return kept or name
+
+
+def _missing(value: Any) -> bool:
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0)
+
+
+def _option_line(item: Any) -> bool:
+    """A 0 d choice under a dish written as an item: no amount, no quantity, no unit price."""
+    return (isinstance(item, dict) and item.get("amount") is None
+            and _missing(item.get("quantity")) and item.get("unit_price") in (None, 0))
 
 
 def _mark_leading_zeros(text: str) -> tuple[str, bool]:
@@ -96,9 +144,15 @@ def _matches(q: float, u: float, amount: float) -> bool:
 
 def _fix_item(item: dict[str, Any], notes: set[str]) -> None:
     name = item.get("name")
+    if isinstance(name, str) and (latin := _latin_name(name)) != name:
+        item["name"] = name = latin
+        notes.add("script")
     if isinstance(name, str) and _ITEM_CODE.match(name):
         item["name"] = _ITEM_CODE.sub("", name, count=1)
         notes.add("codes")
+    if item.get("amount") == 0 and _missing(item.get("quantity")):
+        item["quantity"] = 1  # a printed 0 d line: kept, for the user to see and delete
+        notes.add("zero_lines")
 
     marked = any(isinstance(item.get(k), str) and item[k].startswith(_LZ) for k in ("quantity", "unit_price", "amount"))
     if marked:
@@ -157,6 +211,10 @@ def repair_receipt(raw: str) -> tuple[Receipt, list[str]] | None:
         if not isinstance(data, dict) or not isinstance(data.get("items"), list):
             continue
         notes: set[str] = set()
+        options = [it for it in data["items"] if _option_line(it)]
+        if options:
+            data["items"] = [it for it in data["items"] if not _option_line(it)]
+            notes.add("options")
         for item in data["items"]:
             if isinstance(item, dict):
                 _fix_item(item, notes)
