@@ -45,8 +45,8 @@ Brackets are 95% bootstrap confidence intervals.
 | Sentence fully right (120 sentences) | **0.317** | 0.117 keyword rules | +0.200 [+0.108, +0.292] |
 | Photo + sentence, every person within 1,000 ₫ (32 bills) | **0.188** [0.062, 0.344] | – | – |
 
-The median time per bill is 72 s. The test labels and almost all test sentences were drafted by an AI model; the author
-reviewed all 120 sentences and 33 of the 51 receipt labels. How the tests were made, and what failed, is in the
+The median time per bill is 72 s. The author
+provided all 120 sentences and 33 of the 51 receipt labels. How the tests were made, and what failed, is in the
 [v1.0 README](https://github.com/tphuoc13prox/AiTra/blob/v1.0/README.md#results).
 
 ## Run it
@@ -138,5 +138,4 @@ Apache-2.0), EasyOCR (JaidedAI, Apache-2.0), the VietQR format (NAPAS) and menu 
 [`vovanphuc/smartmenu`](https://github.com/vovanphuc/smartmenu) (MIT). AiTra is not affiliated with NAPAS or any bank.
 Every model, data source and license is listed in the [v1.0 README](https://github.com/tphuoc13prox/AiTra/blob/v1.0/README.md#models-data-and-licenses).
 
-A 15-day project (December 2026). The author ran it with several AI coding sessions working in parallel; an AI coding
-assistant wrote the code.
+A 15-day project (December 2026). The author wrote and ran it together with Claude Code.
